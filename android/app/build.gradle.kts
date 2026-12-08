@@ -45,6 +45,7 @@ val liveQueueBannerAdUnit = "ca-app-pub-7122298728977161/4335216154"
 android {
     namespace = "com.opencloudgaming.opennow"
     compileSdk = 37
+    ndkVersion = "29.0.13846066"
 
     defaultConfig {
         applicationId = "com.opencloudgaming.opennow.chizui"
