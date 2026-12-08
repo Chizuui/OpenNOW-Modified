@@ -102,6 +102,7 @@ internal class AdConsent : ViewModel() {
         refreshSucceeded && needsConsent && !requiredFormAttempted && !showingForm
 
     fun refresh(activity: Activity) {
+        if (!ADS_ENABLED) return
         if (refreshing || refreshSucceeded || activity.isFinishing || activity.isDestroyed) return
         refreshing = true
         try {
@@ -192,6 +193,7 @@ internal class AdConsent : ViewModel() {
 }
 
 internal suspend fun initializeGoogleAds(app: Context): Boolean {
+    if (!ADS_ENABLED) return false
     val initialization = synchronized(adsInitializationLock) {
         val current = adsInitialization
         if (current != null && SystemClock.elapsedRealtime() < adsInitializationRetryAtMs) {

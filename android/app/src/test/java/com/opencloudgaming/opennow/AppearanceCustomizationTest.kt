@@ -23,8 +23,9 @@ class AppearanceCustomizationTest {
     }
 
     @Test
-    fun appearanceRequiresAnUnlockOnPhonesAndRemainsAvailableOnTv() {
-        assertFalse(OpenNowUiState().canCustomizeAppearance)
+    fun appearanceIsAvailableWithoutUnlockInNoAdsDistribution() {
+        assertFalse(ADS_ENABLED)
+        assertTrue(OpenNowUiState().canCustomizeAppearance)
         assertTrue(OpenNowUiState(appearanceCustomizationUnlocked = true).canCustomizeAppearance)
         assertTrue(OpenNowUiState(androidTvProfile = true).canCustomizeAppearance)
     }

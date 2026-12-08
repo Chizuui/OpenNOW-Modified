@@ -11,6 +11,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 
 internal const val APP_MONETIZATION_PREFS_NAME = "opennow_monetization"
+
+/** No-ads distribution: MobileAds is never initialized/requested and appearance is not ad-gated. */
+internal const val ADS_ENABLED = false
 private const val CUSTOMIZATION_UNLOCKED_KEY = "customization_unlocked"
 
 /** Installation-level grants and acknowledgements stay outside editable settings and exports. */
@@ -55,7 +58,7 @@ internal fun AppSettings.withAppearanceFrom(saved: AppSettings): AppSettings = c
 )
 
 internal val OpenNowUiState.canCustomizeAppearance: Boolean
-    get() = androidTvProfile || appearanceCustomizationUnlocked
+    get() = !ADS_ENABLED || androidTvProfile || appearanceCustomizationUnlocked
 
 @Composable
 internal fun SupportNoticeDialog(onDismiss: () -> Unit) {
