@@ -6,8 +6,33 @@ internal fun isSessionAdsRequired(adState: SessionAdState?): Boolean =
 internal fun sessionAdItems(adState: SessionAdState?): List<SessionAdInfo> =
     adState?.sessionAds?.takeIf { it.isNotEmpty() } ?: adState?.ads.orEmpty()
 
+internal fun sessionAdMediaUrls(ad: SessionAdInfo?): List<String> {
+    if (ad == null) return emptyList()
+    return buildList {
+        ad.adMediaFiles.forEach { add(it.mediaFileUrl) }
+        add(ad.adUrl)
+        add(ad.mediaUrl)
+    }.mapNotNull { it?.trim()?.takeIf(String::isNotEmpty) }.distinct()
+}
+
 internal fun shouldWaitForQueueAdPlayback(adState: SessionAdState?): Boolean =
     isSessionAdsRequired(adState) && sessionAdItems(adState).isNotEmpty()
+
+internal fun canShowQueueBanner(state: OpenNowUiState): Boolean {
+    val session = state.streamSession ?: return false
+    if (state.streamStatus != "queue" || state.streamLaunchMinimized || state.androidPictureInPictureActive ||
+        state.androidTvProfile || (!BuildConfig.DEBUG && state.settings.demoMode) || isTerminalSessionStatus(session.status)
+    ) return false
+
+    val adState = session.adState
+    if (state.queueAdActiveId != null || adState?.isQueuePaused == true || sessionAdItems(adState).isNotEmpty()) {
+        return false
+    }
+    return when (queueLaunchStatus(state).kind) {
+        QueueLaunchStatusKind.QueuePosition, QueueLaunchStatusKind.WaitingForRig -> true
+        else -> false
+    }
+}
 
 internal fun mergeQueueAdState(
     previous: SessionAdState?,

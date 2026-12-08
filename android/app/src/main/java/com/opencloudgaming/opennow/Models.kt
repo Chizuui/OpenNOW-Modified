@@ -247,6 +247,7 @@ data class StreamSettings(
 
 internal fun StreamSettings.withUserStreamOptionsFrom(source: StreamSettings): StreamSettings =
     copy(
+        gameLanguage = source.gameLanguage,
         microphoneMode = source.microphoneMode,
         videoOutput = source.videoOutput,
         microphoneDeviceId = source.microphoneDeviceId,
@@ -403,6 +404,8 @@ data class KeyboardOverlayButton(
     val actionId: String,
     /** Stable initial grid slot; moving the button stores an orientation-specific offset instead. */
     val layoutIndex: Int = -1,
+    /** Optional position in the movable area, measured from the physical top-left. */
+    val relativePosition: TouchOffset? = null,
 )
 
 /**
@@ -429,6 +432,7 @@ data class AndroidTouchSettings(
     /** Individually movable keyboard/mouse buttons; not limited by the gamepad's extra-button count. */
     val keyboardButtons: List<KeyboardOverlayButton> = defaultKeyboardOverlayButtons(),
     val opacity: Float = 0.82f,
+    val buttonBackgroundOpacity: Float = 1f,
     val scale: Float = 1f,
     val buttonScale: Float = 1.102468f,
     val stickScale: Float = 1f,
@@ -478,6 +482,7 @@ data class AndroidTouchSettings(
     val rightOffsetXDp: Float = 0f,
     val rightOffsetYDp: Float = 0f,
     val mouseDirectClick: Boolean = false,
+    val mouseButtonDragEnabled: Boolean = false,
     /** Opt-in: relative slides and completed double taps for absolute clicks. */
     val experimentalSlideDirectClick: Boolean = false,
     val nativeTouchMode: NativeTouchMode = NativeTouchMode.Auto,
@@ -571,6 +576,7 @@ data class AndroidTouchSettings(
         val defaultSettings = AndroidTouchSettings()
         return this.copy(
             opacity = defaultSettings.opacity,
+            buttonBackgroundOpacity = defaultSettings.buttonBackgroundOpacity,
             scale = defaultSettings.scale,
             buttonScale = defaultSettings.buttonScale,
             stickScale = defaultSettings.stickScale,
@@ -671,6 +677,7 @@ data class AppSettings(
     /** Opt-in experimental console shell. */
     val experimentalSpaceUi: Boolean = false,
     val hideStreamButtons: Boolean = false,
+    val showTouchControlsStatusButton: Boolean = false,
     val streamKeyboardClearConfirmationDisabled: Boolean = false,
     val streamKeyboardButtonPosition: StreamKeyboardButtonPosition = StreamKeyboardButtonPosition(),
     val showAntiAfkIndicator: Boolean = true,
@@ -738,6 +745,7 @@ data class AppSettings(
     /** One-time upgrade from the old 0% touch-stick default; later explicit choices are retained. */
     val touchJoystickDefaultVersion: Int = 0,
     val touchControlPresets: List<TouchControlPreset> = emptyList(),
+    val gameTouchLayouts: Map<String, GameTouchLayouts> = emptyMap(),
     val androidStreamGuideDismissed: Boolean = false,
     val androidPhysicalControllerPromptDismissed: Boolean = false,
     val discordRichPresence: Boolean = false,
@@ -918,7 +926,7 @@ internal fun activeStreamModeStatus(
     // notification or bug report. A decoded frame (or explicit final selection) is authoritative.
     val displayedPixels = decodedPixels ?: finalSelectedPixels ?: requestedPixels
     val resolutionSource = when {
-        displayedPixels == requestedPixels -> null
+        displayedPixels == requestedPixels || displayedPixels == streamResolutionPixels(transportSettings) -> null
         finalSelectedPixels == displayedPixels ||
             (decodedPixels != null && negotiatedPixels == displayedPixels) ->
             StreamResolutionChangeSource.ServerNegotiatedFallback

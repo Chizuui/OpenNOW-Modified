@@ -37,6 +37,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -74,11 +75,33 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlin.math.min
 import kotlin.math.floor
+
+internal enum class LoginService { Nvidia, Boosteroid }
+
+@Composable
+internal fun LoginServiceSelector(
+    selected: LoginService?,
+    onNvidia: () -> Unit,
+    onBoosteroid: () -> Unit,
+    nvidiaChoice: (@Composable () -> Unit)? = null,
+) {
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (nvidiaChoice != null) nvidiaChoice()
+        else FilterChip(
+            selected = selected == LoginService.Nvidia,
+            onClick = onNvidia,
+            label = { Text(stringResource(R.string.login_service_nvidia)) },
+        )
+        FilterChip(
+            selected = selected == LoginService.Boosteroid,
+            onClick = onBoosteroid,
+            label = { Text(stringResource(R.string.boosteroid_name)) },
+        )
+    }
+}
 
 @Composable
 internal fun LoginScreen(state: OpenNowUiState, viewModel: OpenNowViewModel) {
@@ -87,32 +110,27 @@ internal fun LoginScreen(state: OpenNowUiState, viewModel: OpenNowViewModel) {
     val scope = rememberCoroutineScope()
     var tokenDialogVisible by remember { mutableStateOf(false) }
     var tokenInput by remember { mutableStateOf("") }
-    var pendingLogText by remember { mutableStateOf("") }
     var logExportInProgress by remember { mutableStateOf(false) }
     val logExportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
         if (uri == null) {
             logExportInProgress = false
             return@rememberLauncherForActivityResult
         }
-        val logText = pendingLogText
+        logExportInProgress = true
         scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    context.contentResolver.openOutputStream(uri)?.use { output ->
-                        output.write(logText.toByteArray(Charsets.UTF_8))
-                    } ?: error("Could not open log file")
-                }
-            }
-            result.onSuccess {
+            runDiagnosticAction(
+                onFailure = { error ->
+                    Toast.makeText(
+                        context,
+                        error.message ?: context.getString(R.string.login_logs_export_failed),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                },
+                onFinished = { logExportInProgress = false },
+            ) {
+                viewModel.saveReadableDebugLog(uri)
                 Toast.makeText(context, context.getString(R.string.login_logs_exported), Toast.LENGTH_SHORT).show()
-            }.onFailure { error ->
-                Toast.makeText(
-                    context,
-                    error.message ?: context.getString(R.string.login_logs_export_failed),
-                    Toast.LENGTH_LONG,
-                ).show()
             }
-            logExportInProgress = false
         }
     }
     val tvLogin = state.androidTvProfile
@@ -163,25 +181,42 @@ internal fun LoginScreen(state: OpenNowUiState, viewModel: OpenNowViewModel) {
                 )
                 Spacer(Modifier.height(if (compactForPhonePairing) 8.dp else 20.dp))
                 Text(
-                    "OpenNOW",
+                    stringResource(R.string.app_name),
                     color = TextPrimary,
                     style = if (compactForPhonePairing) MaterialTheme.typography.headlineLarge else MaterialTheme.typography.displaySmall,
                     fontWeight = FontWeight.Bold,
                 )
-                Text(
-                    stringResource(R.string.login_tagline),
-                    color = TextMuted,
-                    style = if (compactForPhonePairing) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge,
-                )
-                Spacer(Modifier.height(if (compactForPhonePairing) 12.dp else 28.dp))
-                ProviderPicker(state.providers, state.selectedProvider, viewModel::selectProvider)
+                Spacer(Modifier.height(if (compactForPhonePairing) 12.dp else 24.dp))
+                if (BOOSTEROID_AVAILABLE) {
+                    if (deviceLoginPrompt == null && !normalLoginBusy && !state.boosteroid.signingIn) {
+                        val showAllianceOptions = state.providers.size > 1 ||
+                            !state.selectedProvider.code.equals("NVIDIA", ignoreCase = true)
+                        LoginServiceSelector(
+                            selected = LoginService.Nvidia,
+                            onNvidia = {},
+                            onBoosteroid = viewModel::signInToBoosteroid,
+                            nvidiaChoice = if (showAllianceOptions) {
+                                {
+                                    ProviderPicker(
+                                        state.providers,
+                                        state.selectedProvider,
+                                        viewModel::selectProvider,
+                                        serviceName = stringResource(R.string.login_service_nvidia),
+                                    )
+                                }
+                            } else null,
+                        )
+                    }
+                } else {
+                    ProviderPicker(state.providers, state.selectedProvider, viewModel::selectProvider)
+                }
                 Spacer(Modifier.height(if (compactForPhonePairing) 8.dp else 16.dp))
                 deviceLoginPrompt?.let { prompt ->
                     DeviceLoginPanel(prompt = prompt, phase = state.launchPhase, onCancel = viewModel::cancelLogin)
                 } ?: Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Button(
                         onClick = { viewModel.login() },
-                        enabled = !normalLoginBusy,
+                        enabled = !normalLoginBusy && !state.boosteroid.signingIn,
                         modifier = Modifier.focusRequester(signInFocusRequester),
                         colors = ButtonDefaults.buttonColors(
                             disabledContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.72f),
@@ -199,6 +234,7 @@ internal fun LoginScreen(state: OpenNowUiState, viewModel: OpenNowViewModel) {
                         Text(
                             when {
                                 state.launchPhase.isNotBlank() -> state.launchPhase
+                                BOOSTEROID_AVAILABLE -> stringResource(R.string.action_sign_in)
                                 preferDeviceCodeLogin -> stringResource(R.string.login_tv_start, state.selectedProvider.displayName)
                                 else -> stringResource(R.string.login_with_provider, state.selectedProvider.displayName)
                             },
@@ -255,20 +291,13 @@ internal fun LoginScreen(state: OpenNowUiState, viewModel: OpenNowViewModel) {
                                 viewModel.requestDiagnosticShare()
                             } else {
                                 logExportInProgress = true
-                                scope.launch {
-                                    runCatching { viewModel.sanitizedDebugLogText() }
-                                        .onSuccess { logs ->
-                                            pendingLogText = logs
-                                            logExportLauncher.launch(viewModel.debugLogFileName())
-                                        }
-                                        .onFailure { error ->
-                                            Toast.makeText(
-                                                context,
-                                                error.message ?: context.getString(R.string.login_logs_export_failed),
-                                                Toast.LENGTH_LONG,
-                                            ).show()
-                                            logExportInProgress = false
-                                        }
+                                runCatching { logExportLauncher.launch(viewModel.debugLogFileName()) }.onFailure { error ->
+                                    Toast.makeText(
+                                        context,
+                                        error.message ?: context.getString(R.string.login_logs_export_failed),
+                                        Toast.LENGTH_LONG,
+                                    ).show()
+                                    logExportInProgress = false
                                 }
                             }
                         },

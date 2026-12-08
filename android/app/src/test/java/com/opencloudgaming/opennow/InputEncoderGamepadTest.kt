@@ -135,6 +135,36 @@ class InputEncoderGamepadTest {
     }
 
     @Test
+    fun routesUnmappedStickClicksOnlyForControllerDevices() {
+        val unknown = KeyEvent.KEYCODE_UNKNOWN
+        for ((scanCode, expectedMask) in listOf(
+            317 to GamepadButtonMapping.LEFT_THUMB,
+            318 to GamepadButtonMapping.RIGHT_THUMB,
+        )) {
+            val keyCode = GamepadButtonMapping.resolveKeyCode(unknown, scanCode, controllerInputDevice = true)
+            assertTrue(NativeStreamInputRouter.shouldRouteKeyAsGamepad(true, keyCode))
+            assertEquals(expectedMask, GamepadButtonMapping.maskForKeyCode(keyCode))
+            assertEquals(unknown, GamepadButtonMapping.resolveKeyCode(unknown, scanCode, controllerInputDevice = false))
+        }
+        val mapped = KeyEvent.KEYCODE_BUTTON_A
+        assertEquals(mapped, GamepadButtonMapping.resolveKeyCode(mapped, 317, controllerInputDevice = true))
+        assertEquals(unknown, GamepadButtonMapping.resolveKeyCode(unknown, 319, controllerInputDevice = true))
+    }
+
+    @Test
+    fun consumesUnmappedNumberedControllerButtonsBeforeAndroidCanFallBackToA() {
+        for (keyCode in KeyEvent.KEYCODE_BUTTON_1..KeyEvent.KEYCODE_BUTTON_16) {
+            assertFalse(NativeStreamInputRouter.shouldRouteKeyAsGamepad(true, keyCode))
+            assertTrue(NativeStreamInputRouter.shouldConsumeUnmappedGamepadButton(true, keyCode))
+            assertFalse(NativeStreamInputRouter.shouldConsumeUnmappedGamepadButton(false, keyCode))
+        }
+        for (keyCode in listOf(KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_L2)) {
+            assertTrue(NativeStreamInputRouter.shouldRouteKeyAsGamepad(true, keyCode))
+            assertFalse(NativeStreamInputRouter.shouldConsumeUnmappedGamepadButton(true, keyCode))
+        }
+    }
+
+    @Test
     fun buildsSteamMenuAsGuideHeldWithA() {
         assertEquals(GamepadButtonMapping.GUIDE, SteamMenuChord.buttons(aPressed = false))
         assertEquals(
@@ -203,6 +233,24 @@ class InputEncoderGamepadTest {
         assertFalse(AndroidControllerInput.isControllerDevice(misleadingSources, "virtual-remote"))
         assertFalse(AndroidControllerInput.isControllerEvent(InputDevice.SOURCE_GAMEPAD, misleadingSources, "virtual-remote"))
         assertTrue(AndroidControllerInput.isControllerDevice(misleadingSources, "Xbox Wireless Controller"))
+    }
+
+    @Test
+    fun androidTvReceiversWithGamepadSourceBitsStayOffTheGamepadRoute() {
+        val keySource = InputDevice.SOURCE_KEYBOARD or InputDevice.SOURCE_DPAD or InputDevice.SOURCE_GAMEPAD
+        val bleSources = keySource or InputDevice.SOURCE_JOYSTICK
+
+        for ((name, sources) in listOf(
+            "MStar Smart TV IR Receiver" to keySource,
+            "Smart BLE Remote Consumer Control" to bleSources,
+        )) {
+            assertFalse(AndroidControllerInput.isControllerDevice(sources, name))
+            assertFalse(AndroidControllerInput.isControllerEvent(keySource, sources, name))
+        }
+        assertFalse(AndroidControllerInput.isControllerEvent(
+            InputDevice.SOURCE_JOYSTICK, bleSources, "Smart BLE Remote Consumer Control",
+        ))
+        assertTrue(AndroidControllerInput.isControllerDevice(bleSources, "Wireless Controller Touchpad"))
     }
 
     @Test

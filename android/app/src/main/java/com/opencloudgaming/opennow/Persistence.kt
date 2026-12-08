@@ -422,6 +422,7 @@ internal fun loadAndroidSettings(
     return loadSettingsWithNvstDefault(raw, persistInitialOrMigration)
         .withCurrentStreamPresentationDefaults()
         .normalizedForAndroid()
+        .normalizingGameTouchLayouts()
 }
 
 class SettingsStore(context: Context) {
@@ -996,6 +997,7 @@ internal fun AndroidTouchSettings.normalizedTouchControls(): AndroidTouchSetting
             .mapValues { (_, appearance) -> appearance.normalized() }
             .filterValues { it != TouchButtonAppearance() },
         opacity = opacity.finiteIn(0f, 1f, touchDefaults.opacity),
+        buttonBackgroundOpacity = buttonBackgroundOpacity.finiteIn(0f, 1f, touchDefaults.buttonBackgroundOpacity),
         scale = scale.finiteIn(0.6f, 1.4f, touchDefaults.scale),
         buttonScale = buttonScale.finiteIn(0.65f, 1.5f, touchDefaults.buttonScale),
         stickScale = stickScale.finiteIn(0.65f, 1.5f, touchDefaults.stickScale),

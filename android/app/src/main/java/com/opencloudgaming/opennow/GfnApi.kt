@@ -52,6 +52,7 @@ import okhttp3.dnsoverhttps.DnsOverHttps
 import java.io.Closeable
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.io.IOException
 import java.io.OutputStreamWriter
 import java.net.BindException
 import java.net.InetSocketAddress
@@ -968,14 +969,19 @@ internal fun gfnGraphQlAppsFallbackUrl(
         .build()
 }
 
+internal class GfnGraphQlUnauthorizedException : IOException("GeForce NOW GraphQL returned HTTP 401")
+
 private suspend fun OkHttpClient.awaitGfnGraphQlText(request: Request): Pair<Int, String> {
     val primary = awaitText(request)
+    if (primary.first == 401) throw GfnGraphQlUnauthorizedException()
     val fallbackUrl = gfnGraphQlAppsFallbackUrl(
         primaryUrl = request.url,
         statusCode = primary.first,
         responseBody = primary.second,
     ) ?: return primary
-    return awaitText(request.newBuilder().url(fallbackUrl).build())
+    val fallback = awaitText(request.newBuilder().url(fallbackUrl).build())
+    if (fallback.first == 401) throw GfnGraphQlUnauthorizedException()
+    return fallback
 }
 
 private fun bearerAuthorization(token: String): String = "Bearer $token"
@@ -1214,6 +1220,9 @@ class GfnAuthRepository(
     private val http: OkHttpClient = defaultHttpClient(),
 ) {
     private val externalOAuthRedirects = Channel<Map<String, String>>(capacity = 4)
+    private var lastUnauthorizedRefresh: UnauthorizedRefreshAttempt? = null
+
+    private data class UnauthorizedRefreshAttempt(val session: AuthSession, val startedAtMs: Long)
 
     private data class OAuthCallbackServers(
         val port: Int,
@@ -1267,10 +1276,22 @@ class GfnAuthRepository(
         forceRefresh: Boolean = false,
         throwOnRefreshFailure: Boolean = forceRefresh,
         removeExpiredSessionOnFailure: Boolean = true,
+        rejectedSession: AuthSession? = null,
     ): AuthSession? =
         AUTH_RESTORE_MUTEX.withLock {
             authStore.reload()
             val restored = authStore.activeSession() ?: return@withLock null
+            if (rejectedSession != null) {
+                if (!restored.isSameAuthAccount(rejectedSession)) return@withLock null
+                // Another request or WorkManager may have already replaced the rejected token.
+                if (restored.gfnRequestToken() != rejectedSession.gfnRequestToken()) return@withLock restored
+                val now = SystemClock.elapsedRealtime()
+                val last = lastUnauthorizedRefresh
+                if (last != null && last.session.isSameAuthAccount(rejectedSession) &&
+                    last.session.gfnRequestToken() == rejectedSession.gfnRequestToken() && now - last.startedAtMs < 5_000L
+                ) return@withLock null
+                lastUnauthorizedRefresh = UnauthorizedRefreshAttempt(rejectedSession, now)
+            }
             var session = restored
             var clientTokenFailure: Exception? = null
             if (session.tokens.clientToken.isNullOrBlank() || isNearExpiry(session.tokens.clientTokenExpiresAt, CLIENT_TOKEN_REFRESH_WINDOW_MS)) {
@@ -1291,12 +1312,13 @@ class GfnAuthRepository(
                 }
             }
 
-            val refreshed = if (forceRefresh || isNearExpiry(session.tokens.expiresAt, TOKEN_REFRESH_WINDOW_MS)) {
+            val refreshed = if (rejectedSession != null || forceRefresh || isNearExpiry(session.tokens.expiresAt, TOKEN_REFRESH_WINDOW_MS)) {
                 refreshSession(
                     session = session,
-                    forceRefresh = forceRefresh || throwOnRefreshFailure,
+                    forceRefresh = rejectedSession != null || forceRefresh || throwOnRefreshFailure,
                     removeExpiredSessionOnFailure = removeExpiredSessionOnFailure,
                     clientTokenFailure = clientTokenFailure,
+                    discardRejectedIdToken = rejectedSession != null,
                 )
             } else {
                 session
@@ -1535,8 +1557,11 @@ class GfnAuthRepository(
         forceRefresh: Boolean,
         removeExpiredSessionOnFailure: Boolean,
         clientTokenFailure: Exception?,
+        discardRejectedIdToken: Boolean,
     ): AuthSession {
-        val tokens = session.tokens
+        // A response that only rotates the access token must not keep a rejected ID token as
+        // the preferred credential. Preserve the saved snapshot if the refresh itself fails.
+        val tokens = if (discardRejectedIdToken) session.tokens.copy(idToken = null) else session.tokens
         val refreshErrors = mutableListOf<String>()
         val refreshFailures = mutableListOf<Exception>().apply { clientTokenFailure?.let(::add) }
 
@@ -2352,6 +2377,7 @@ class GfnCatalogRepository(
         filterIds: List<String> = emptyList(),
         maxPages: Int = MAX_CATALOG_PAGES,
         includeSupplementalPublicVariants: Boolean = true,
+        onFirstPage: ((CatalogBrowseResult) -> Unit)? = null,
     ): CatalogBrowseResult {
         val vpcId = getVpcId(token, providerStreamingBaseUrl)
         val definitions = fetchFilterAndSortDefinitions(token)
@@ -2362,6 +2388,22 @@ class GfnCatalogRepository(
                 acc.putAll(obj)
                 acc
             }
+        fun browseResult(page: CatalogAppsPage, games: List<GameInfo>): CatalogBrowseResult {
+            val ordered = applyCatalogSortGuarantees(games, selectedSort.id)
+            return CatalogBrowseResult(
+                games = ordered,
+                numberReturned = page.numberReturned,
+                numberSupported = max(page.numberSupported, ordered.size),
+                totalCount = max(page.totalCount, ordered.size),
+                hasNextPage = page.hasNextPage,
+                endCursor = page.endCursor?.takeIf { it.isNotBlank() },
+                searchQuery = searchQuery,
+                selectedSortId = selectedSort.id,
+                selectedFilterIds = selectedFilters,
+                filterGroups = definitions.filterGroups,
+                sortOptions = definitions.sortOptions,
+            )
+        }
         val page = fetchCatalogAppsPages(
             token = token,
             vpcId = vpcId,
@@ -2370,29 +2412,19 @@ class GfnCatalogRepository(
             fetchCount = DEFAULT_CATALOG_FETCH_COUNT,
             filters = JsonObject(filters),
             maxPages = maxPages,
+            onFirstPage = onFirstPage?.let { publish ->
+                { firstPage -> publish(browseResult(firstPage, dedupeGames(firstPage.games))) }
+            },
         )
         val publicGames = if (includeSupplementalPublicVariants) fetchPublicGames() else emptyList()
-        val games = dedupeGames(page.apps.map(::appToGame))
+        val games = dedupeGames(page.games)
         val withSearchFallbacks = if (searchQuery.isBlank() || publicGames.isEmpty()) {
             games
         } else {
             dedupeGames(games + publicGames.filter { it.matchesSearch(searchQuery) })
         }
         val merged = if (publicGames.isEmpty()) withSearchFallbacks else mergePublicGameVariants(withSearchFallbacks, publicGames)
-        val ordered = applyCatalogSortGuarantees(merged, selectedSort.id)
-        return CatalogBrowseResult(
-            games = ordered,
-            numberReturned = page.numberReturned,
-            numberSupported = max(page.numberSupported, ordered.size),
-            totalCount = max(page.totalCount, ordered.size),
-            hasNextPage = page.hasNextPage,
-            endCursor = page.endCursor?.takeIf { it.isNotBlank() },
-            searchQuery = searchQuery,
-            selectedSortId = selectedSort.id,
-            selectedFilterIds = selectedFilters,
-            filterGroups = definitions.filterGroups,
-            sortOptions = definitions.sortOptions,
-        )
+        return browseResult(page, merged)
     }
 
     private suspend fun fetchCatalogAppsPages(
@@ -2403,14 +2435,18 @@ class GfnCatalogRepository(
         fetchCount: Int,
         filters: JsonObject,
         maxPages: Int,
+        onFirstPage: ((CatalogAppsPage) -> Unit)?,
     ): CatalogAppsPage {
-        val collectedApps = mutableListOf<JsonObject>()
+        val games = mutableListOf<GameInfo>()
         var numberReturned = 0
         var numberSupported = 0
         var totalCount = 0
         var hasNextPage = false
         var endCursor: String? = null
         var cursor = ""
+        fun result(games: List<GameInfo>) = CatalogAppsPage(
+            games, numberReturned, numberSupported, totalCount, hasNextPage, endCursor,
+        )
         for (page in 0 until maxPages.coerceIn(1, MAX_CATALOG_REQUEST_PAGES)) {
             val payload = postGraphQlWithAppStoreFallback(
                 query = { includeAppStore -> catalogQuery(searchQuery.isNotBlank(), includeAppStore) },
@@ -2426,24 +2462,18 @@ class GfnCatalogRepository(
                 token = token,
             )
             val apps = payload.obj("data")?.obj("apps")
-            val items = apps?.arr("items")?.mapNotNull { it.asObject() }.orEmpty()
-            collectedApps += items
+            val items = apps?.arr("items")?.mapNotNull { it.asObject()?.let(::appToGame) }.orEmpty()
+            games += items
             numberReturned += apps?.int("numberReturned") ?: items.size
             numberSupported = apps?.int("numberSupported") ?: numberSupported
             totalCount = apps?.obj("pageInfo")?.int("totalCount") ?: totalCount
             hasNextPage = apps?.obj("pageInfo")?.boolean("hasNextPage") ?: false
             endCursor = apps?.obj("pageInfo")?.string("endCursor")
+            if (page == 0 && items.isNotEmpty()) onFirstPage?.invoke(result(items))
             if (!hasNextPage || endCursor.isNullOrBlank()) break
             cursor = endCursor.orEmpty()
         }
-        return CatalogAppsPage(
-            apps = collectedApps,
-            numberReturned = numberReturned,
-            numberSupported = numberSupported,
-            totalCount = totalCount,
-            hasNextPage = hasNextPage,
-            endCursor = endCursor,
-        )
+        return result(games)
     }
 
     suspend fun fetchPublicGames(): List<GameInfo> = publicGamesMutex.withLock {
@@ -2617,7 +2647,7 @@ class GfnCatalogRepository(
             .url(url)
             .headers(desktopGraphQlHeaders(token).newBuilder().set("Content-Type", "application/graphql").build())
             .build()
-        val (code, text) = http.awaitText(request)
+        val (code, text) = http.awaitGfnGraphQlText(request)
         if (code !in 200..299) return emptyList()
         return OpenNowJson.parseToJsonElement(text).jsonObject.checkGraphQlErrors("App metadata")
             .obj("data")?.obj("apps")?.arr("items")?.mapNotNull { it.asObject() }.orEmpty()
@@ -2892,7 +2922,7 @@ class GfnCatalogRepository(
     )
 
     private data class CatalogAppsPage(
-        val apps: List<JsonObject>,
+        val games: List<GameInfo>,
         val numberReturned: Int,
         val numberSupported: Int,
         val totalCount: Int,

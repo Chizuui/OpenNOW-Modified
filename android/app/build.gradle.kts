@@ -5,6 +5,7 @@ import com.opencloudgaming.buildlogic.WebRtcTextureDeliveryFactory
 
 plugins {
     id("com.android.application")
+    id("com.google.gms.google-services")
     id("org.jetbrains.kotlin.plugin.compose")
     id("org.jetbrains.kotlin.plugin.serialization")
 }
@@ -23,11 +24,23 @@ androidComponents.onVariants { variant ->
     )
 }
 
+val bundleRequest = Regex(
+    "bundle(?:Debug|Release)?|(?:package|sign)(?:Debug|Release)Bundle",
+    RegexOption.IGNORE_CASE,
+)
 val buildingPlayReleaseBundle =
     providers.gradleProperty("distribution").orNull.equals("play-store", ignoreCase = true) ||
         gradle.startParameter.taskNames.any { taskName ->
-            taskName.substringAfterLast(":").equals("bundleRelease", ignoreCase = true)
+            bundleRequest.matches(taskName.substringAfterLast(":"))
         }
+
+val liveAdsInDebug = providers.gradleProperty("adMobLive").map(String::toBooleanStrict).orElse(false).get()
+val liveAdMobAppId = "ca-app-pub-7122298728977161~1479293036"
+val liveCatalogTopAdUnit = "ca-app-pub-7122298728977161/6903384802"
+val liveCatalogInlineAdUnit = "ca-app-pub-7122298728977161/1978231300"
+val testCatalogAdUnit = "ca-app-pub-3940256099942544/2247696110"
+val liveColoursAdUnit = "ca-app-pub-7122298728977161/7896458732"
+val liveQueueBannerAdUnit = "ca-app-pub-7122298728977161/4335216154"
 
 android {
     namespace = "com.opencloudgaming.opennow"
@@ -35,17 +48,17 @@ android {
 
     defaultConfig {
         applicationId = "com.opencloudgaming.opennow.chizui"
-        minSdk = 23
+        minSdk = 24
         // Android 17 target changes are audited; LAN access is permission-gated at its feature boundary.
         //noinspection EditedTargetSdkVersion
         targetSdk = 37
-        versionCode = 198
-        versionName = "2.4.2"
+        versionCode = 216
+        versionName = "2.6.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-        buildConfigField("boolean", "APK_UPDATES_SUPPORTED", "true")
-        buildConfigField("boolean", "PLAY_STORE_RELEASE", "false")
-        buildConfigField("boolean", "LOCAL_APP_LAUNCHER_SUPPORTED", "true")
+        buildConfigField("boolean", "APK_UPDATES_SUPPORTED", (!buildingPlayReleaseBundle).toString())
+        buildConfigField("boolean", "PLAY_STORE_RELEASE", buildingPlayReleaseBundle.toString())
+        buildConfigField("boolean", "LOCAL_APP_LAUNCHER_SUPPORTED", (!buildingPlayReleaseBundle).toString())
 
         ndk {
             // Keep legacy Intel TV devices eligible; App Bundles deliver only the matching ABI.
@@ -57,14 +70,26 @@ android {
     buildTypes {
         debug {
             isMinifyEnabled = false
+            val appId = if (liveAdsInDebug) liveAdMobAppId else "ca-app-pub-3940256099942544~3347511713"
+            val topCatalogUnit = if (liveAdsInDebug) liveCatalogTopAdUnit else testCatalogAdUnit
+            val inlineCatalogUnit = if (liveAdsInDebug) liveCatalogInlineAdUnit else testCatalogAdUnit
+            val coloursUnit = if (liveAdsInDebug) liveColoursAdUnit else "ca-app-pub-3940256099942544/5224354917"
+            val queueBannerUnit = if (liveAdsInDebug) liveQueueBannerAdUnit else "ca-app-pub-3940256099942544/9214589741"
+            manifestPlaceholders["storeAdMobAppId"] = appId
+            buildConfigField("String", "CATALOG_TOP_NATIVE_AD_UNIT_ID", "\"$topCatalogUnit\"")
+            buildConfigField("String", "CATALOG_INLINE_NATIVE_AD_UNIT_ID", "\"$inlineCatalogUnit\"")
+            buildConfigField("String", "COLOURS_REWARDED_AD_UNIT_ID", "\"$coloursUnit\"")
+            buildConfigField("String", "QUEUE_BANNER_AD_UNIT_ID", "\"$queueBannerUnit\"")
         }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
             signingConfig = signingConfigs.getByName("debug") // LOCAL TESTING ONLY - do not push
-            buildConfigField("boolean", "APK_UPDATES_SUPPORTED", (!buildingPlayReleaseBundle).toString())
-            buildConfigField("boolean", "PLAY_STORE_RELEASE", buildingPlayReleaseBundle.toString())
-            buildConfigField("boolean", "LOCAL_APP_LAUNCHER_SUPPORTED", (!buildingPlayReleaseBundle).toString())
+            manifestPlaceholders["storeAdMobAppId"] = liveAdMobAppId
+            buildConfigField("String", "CATALOG_TOP_NATIVE_AD_UNIT_ID", "\"$liveCatalogTopAdUnit\"")
+            buildConfigField("String", "CATALOG_INLINE_NATIVE_AD_UNIT_ID", "\"$liveCatalogInlineAdUnit\"")
+            buildConfigField("String", "COLOURS_REWARDED_AD_UNIT_ID", "\"$liveColoursAdUnit\"")
+            buildConfigField("String", "QUEUE_BANNER_AD_UNIT_ID", "\"$liveQueueBannerAdUnit\"")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -73,14 +98,18 @@ android {
     }
 
     sourceSets {
-        getByName("debug").manifest.srcFile("src/sideload/AndroidManifest.xml")
-        getByName("release").manifest.srcFile(
-            if (buildingPlayReleaseBundle) {
-                "src/playBundle/AndroidManifest.xml"
-            } else {
-                "src/sideload/AndroidManifest.xml"
-            },
-        )
+        // Both the activity and provider implementation are APK-only.
+        val distributionSource = if (buildingPlayReleaseBundle) "playBundle" else "sideload"
+        listOf("debug", "release").forEach { buildType ->
+            getByName(buildType).apply {
+                manifest.srcFile("src/$distributionSource/AndroidManifest.xml")
+                kotlin.directories.add("src/$distributionSource/java")
+                assets.directories.add("src/$distributionSource/assets")
+            }
+        }
+        if (!buildingPlayReleaseBundle) {
+            getByName("test").kotlin.directories.add("src/testSideload/java")
+        }
     }
 
     buildFeatures {
@@ -114,6 +143,15 @@ android {
     }
 }
 
+// Guard the packaging task too, so abbreviated or custom Gradle tasks cannot emit a sideload AAB.
+if (!buildingPlayReleaseBundle) {
+    tasks.configureEach {
+        if (name.matches(Regex("package(?:Debug|Release)Bundle"))) {
+            doFirst { throw GradleException("Build app bundles with -Pdistribution=play-store.") }
+        }
+    }
+}
+
 // New Android copy stays in the shared English source; Android XML is generated.
 val touchButtonResources = layout.buildDirectory.dir("generated/touchButtonResources")
 val touchButtonEnglishSource = rootProject.file("../locales/en.json")
@@ -126,9 +164,13 @@ val generateTouchButtonResources = tasks.register("generateTouchButtonResources"
             (source["androidStreamInput"] as Map<*, *>) +
             (source["androidStreamVideo"] as Map<*, *>) +
             (source["androidQueueSelector"] as Map<*, *>) +
-            (source["androidSetup"] as Map<*, *>)
+            (source["androidSetup"] as Map<*, *>) +
+            (source["androidBoosteroid"] as Map<*, *>) +
+            (source["androidStoreAds"] as Map<*, *>) +
+            (source["androidMonetization"] as Map<*, *>)
         fun xml(value: String) = value.replace("&", "&amp;").replace("<", "&lt;")
             .replace(">", "&gt;").replace("\"", "\\\"").replace("'", "\\'")
+            .replace("\n", "\\n")
         val output = outputs.files.singleFile.resolve("values/touch_buttons.xml")
         output.parentFile.mkdirs()
         output.writeText("<resources>\n" + strings.entries.joinToString("\n") { (key, value) ->
@@ -179,6 +221,7 @@ kotlin {
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2026.08.00"))
     androidTestImplementation(platform("androidx.compose:compose-bom:2026.08.00"))
+    implementation(platform("com.google.firebase:firebase-bom:35.2.0"))
 
     implementation("androidx.activity:activity-compose:1.13.0")
     implementation("androidx.browser:browser:1.10.0")
@@ -205,7 +248,11 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:5.5.0")
     implementation("com.google.android.play:app-update:2.1.0")
     implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
+    implementation("com.google.android.gms:play-services-ads:25.5.0")
+    implementation("com.google.android.ump:user-messaging-platform:4.0.0")
+    implementation("com.google.firebase:firebase-analytics")
     implementation("com.google.mlkit:language-id:17.0.6")
+    implementation("com.google.mlkit:genai-prompt:1.0.0-beta4")
     // Includes upstream Android AudioRecord restart and stopped-transceiver stats crash fixes.
     implementation("io.github.webrtc-sdk:android:144.7559.14")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")

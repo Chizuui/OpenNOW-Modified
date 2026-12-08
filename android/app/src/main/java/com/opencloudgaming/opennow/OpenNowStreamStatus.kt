@@ -3,19 +3,16 @@ package com.opencloudgaming.opennow
 import android.content.Context
 import android.text.format.DateFormat
 import androidx.annotation.StringRes
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -23,11 +20,11 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -43,6 +40,8 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -77,11 +76,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
@@ -92,17 +93,21 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.Date
+import kotlin.math.roundToInt
 import com.opencloudgaming.opennow.ui.theme.OpenNowPalette
 import com.opencloudgaming.opennow.ui.theme.OpenNowRadius
 import com.opencloudgaming.opennow.ui.theme.OpenNowSpacing
@@ -183,6 +188,16 @@ internal fun StreamKeyboardBar(
             )
             TextButton(
                 onClick = {
+                    val start = value.selection.min
+                    val text = value.text.replaceRange(start, value.selection.max, "@")
+                    onValueChange(TextFieldValue(text, selection = TextRange(start + 1)))
+                },
+                contentPadding = PaddingValues(horizontal = 10.dp),
+            ) {
+                Text("@")
+            }
+            TextButton(
+                onClick = {
                     if (clearConfirmationEnabled) {
                         neverAskAgain = false
                         clearConfirmationOpen = true
@@ -249,6 +264,10 @@ internal fun StreamKeyboardBar(
 
 internal const val MAX_STREAM_KEYBOARD_TEXT_LENGTH = 4096
 
+/** Saved positions and drag deltas are measured from the physical top-left of the stream. */
+internal fun BoxScope.streamStatusBarPlacement(x: Float, y: Float): Modifier =
+    Modifier.align(AbsoluteAlignment.TopLeft).absoluteOffset { IntOffset(x.roundToInt(), y.roundToInt()) }
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun StreamStatsPill(
@@ -264,10 +283,35 @@ internal fun StreamStatsPill(
     keyboardButtonEnabled: Boolean,
     onKeyboardOpen: () -> Unit,
     modifier: Modifier = Modifier,
+    touchControlsHidden: Boolean = false,
+    onTouchControlsToggle: (() -> Unit)? = null,
+    touchControlsToggleEnabled: Boolean = true,
 ) {
-    if (metrics.enabledCount() == 0 && !keyboardButtonEnabled) return
+    if (metrics.enabledCount() == 0 && !keyboardButtonEnabled && onTouchControlsToggle == null) return
     val compact = style == StreamStatsStyle.Compact
     val deviceStatus = rememberCompactStreamDeviceStatus(includeWifiName = metrics.wifiSsid)
+    val touchControlsButton: @Composable () -> Unit = {
+        if (onTouchControlsToggle != null) {
+            StreamStatusButton(
+                icon = if (touchControlsHidden) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                description = if (touchControlsHidden) R.string.stream_statusbar_show_touch_controls
+                    else R.string.stream_statusbar_hide_touch_controls,
+                passthroughId = PASSTHROUGH_ID_STATUS_BAR_TOUCH_CONTROLS,
+                onClick = onTouchControlsToggle,
+                enabled = touchControlsToggleEnabled,
+            )
+        }
+    }
+    val keyboardButton: @Composable () -> Unit = {
+        if (keyboardButtonEnabled) {
+            StreamStatusButton(
+                icon = Icons.Rounded.Keyboard,
+                description = R.string.stream_panel_cd_keyboard,
+                passthroughId = PASSTHROUGH_ID_STATUS_BAR_KEYBOARD,
+                onClick = onKeyboardOpen,
+            )
+        }
+    }
     Surface(
         modifier = modifier
             .padding(OpenNowSpacing.sm)
@@ -284,10 +328,9 @@ internal fun StreamStatsPill(
                 horizontalArrangement = Arrangement.spacedBy(OpenNowSpacing.md),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                touchControlsButton()
                 StreamStatsMetricItems(streamStats, streamSettings, metrics, deviceStatus, sessionStartBatteryPercent, sessionStartedAtMs, sessionNowMs, serverLocation)
-                if (keyboardButtonEnabled) {
-                    StreamStatusKeyboardButton(onClick = onKeyboardOpen)
-                }
+                keyboardButton()
             }
         } else {
             FlowRow(
@@ -310,29 +353,31 @@ internal fun StreamStatsPill(
                     // Two aligned columns instead of a ragged pair of runs.
                     itemModifier = Modifier.weight(1f),
                 )
-                if (keyboardButtonEnabled) {
-                    StreamStatusKeyboardButton(onClick = onKeyboardOpen)
-                }
+                touchControlsButton()
+                keyboardButton()
             }
         }
     }
 }
 
 @Composable
-private fun StreamStatusKeyboardButton(
+private fun StreamStatusButton(
+    icon: ImageVector,
+    @StringRes description: Int,
+    passthroughId: String,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
 ) {
     Box(
-        modifier = modifier
+        modifier = Modifier
             .size(28.dp)
-            .streamTouchPassthrough(PASSTHROUGH_ID_STATUS_BAR_KEYBOARD, inflate = 8.dp)
-            .clickable(role = Role.Button, onClick = onClick),
+            .streamTouchPassthrough(passthroughId, inflate = 8.dp)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Icon(
-            imageVector = Icons.Rounded.Keyboard,
-            contentDescription = stringResource(R.string.stream_panel_cd_keyboard),
+            imageVector = icon,
+            contentDescription = stringResource(description),
             tint = TextPrimary,
             modifier = Modifier.size(20.dp),
         )
@@ -358,506 +403,12 @@ internal fun StreamNetworkQualityNotice(
             text = warning.message,
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
             color = Color(0xffffd38a),
-            style = MaterialTheme.typography.labelMedium,
+            style = MaterialTheme.typography.labelMedium.copy(textDirection = TextDirection.ContentOrLtr),
             fontWeight = FontWeight.SemiBold,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
     }
-}
-
-@Composable
-internal fun ActiveStreamModePill(
-    status: ActiveStreamModeStatus,
-    recoveryReason: String?,
-    bugReportSubmission: BugReportSubmissionState,
-    bugReportVersionCheck: AndroidBugReportVersionCheckState,
-    update: AndroidUpdateState,
-    onBugReportSubmit: (String, String) -> Unit,
-    onBugReportReset: () -> Unit,
-    onBugReportVersionCheck: () -> Unit,
-    onOpenUpdate: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val context = LocalContext.current
-    val appLocale = currentAndroidAppLocale(context)
-    // Only the changes that still raise a notice — see activeStreamModeNoticeChanges.
-    val changes = remember(status) { activeStreamModeNoticeChanges(status) }
-    if (changes.isEmpty()) return
-    val causeAssessment = remember(status, recoveryReason) {
-        activeStreamModeCauseAssessment(status, recoveryReason)
-    }
-    val developerReport = remember(status, recoveryReason) {
-        activeStreamModeDeveloperReport(status, recoveryReason)
-    }
-    val headline = changes.first().let { "${it.label} ${it.requestedValue} → ${it.actualValue}" }
-    val noticeKey = remember(changes, recoveryReason) {
-        changes.joinToString("|") { "${it.label}:${it.requestedValue}:${it.actualValue}" } +
-            "|${recoveryReason.orEmpty()}"
-    }
-    var noticeVisible by remember(noticeKey) { mutableStateOf(true) }
-    var detailsOpen by remember(noticeKey) { mutableStateOf(false) }
-    var reportConfirmationOpen by remember(noticeKey) { mutableStateOf(false) }
-
-    LaunchedEffect(detailsOpen, update.installSource.isGooglePlay) {
-        if (detailsOpen && appLocale.bugReportsAllowed && update.installSource.isGooglePlay) {
-            onBugReportVersionCheck()
-        }
-    }
-
-    LaunchedEffect(noticeKey) {
-        noticeVisible = true
-        delay(ACTIVE_STREAM_MODE_NOTICE_DURATION_MS)
-        noticeVisible = false
-    }
-
-    AnimatedVisibility(
-        visible = noticeVisible,
-        modifier = modifier.padding(horizontal = 8.dp),
-        enter = fadeIn(),
-        exit = fadeOut(),
-    ) {
-        Surface(
-            modifier = Modifier
-                .semantics { contentDescription = "$headline. Tap for details." }
-                .clickable {
-                    if (!bugReportSubmission.uploading) onBugReportReset()
-                    detailsOpen = true
-                }
-                .focusable(),
-            shape = RoundedCornerShape(999.dp),
-            color = Color(0xff4a2f0b).copy(alpha = 0.88f),
-            tonalElevation = 0.dp,
-        ) {
-            Text(
-                text = headline,
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                color = Color(0xffffd38a),
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-
-    if (detailsOpen) {
-        AlertDialog(
-            onDismissRequest = {
-                if (!bugReportSubmission.uploading) detailsOpen = false
-            },
-            title = { Text(stringResource(R.string.stream_profile_changed_title)) },
-            text = {
-                Column(
-                    modifier = Modifier
-                        .heightIn(max = 560.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        color = OpenNowPalette.StatusNotice.copy(alpha = 0.10f),
-                        contentColor = TextPrimary,
-                        border = BorderStroke(1.dp, OpenNowPalette.StatusNotice.copy(alpha = 0.32f)),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Text(
-                                text = stringResource(R.string.stream_profile_changed_why),
-                                color = OpenNowPalette.StatusNotice,
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Text(
-                                text = causeAssessment.summary,
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        }
-                    }
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        changes.forEach { change ->
-                            Column {
-                                Text(
-                                    text = change.label,
-                                    color = TextMuted,
-                                    style = MaterialTheme.typography.labelMedium,
-                                )
-                                Text(
-                                    text = "${change.requestedValue} → ${change.actualValue}",
-                                    color = TextPrimary,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                            }
-                        }
-                    }
-                    when {
-                        bugReportSubmission.uploading -> Text(
-                            text = stringResource(R.string.stream_profile_sending),
-                            color = TextMuted,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                        bugReportSubmission.submitted -> Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(10.dp),
-                            color = Green.copy(alpha = 0.12f),
-                            contentColor = Green,
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Text(
-                                    text = "Sent to developer",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                                bugReportSubmission.reference?.let { reportId ->
-                                    CopyableBugReportId(reportId)
-                                }
-                            }
-                        }
-                        bugReportSubmission.error != null -> Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.error.copy(alpha = 0.12f),
-                            contentColor = MaterialTheme.colorScheme.error,
-                        ) {
-                            Text(
-                                text = bugReportSubmission.error,
-                                modifier = Modifier.padding(10.dp),
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        }
-                    }
-                    Text(
-                        text = stringResource(R.string.stream_profile_settings_unchanged),
-                        color = TextMuted,
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    if (!appLocale.bugReportsAllowed) {
-                        BugReportLocaleGateCard()
-                    } else if (!androidBugReportsAllowed(update, bugReportVersionCheck)) {
-                        BugReportVersionGateCard(
-                            update = update,
-                            versionCheck = bugReportVersionCheck,
-                            onRetry = onBugReportVersionCheck,
-                            onOpenUpdate = onOpenUpdate,
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                when {
-                    bugReportSubmission.uploading -> Button(
-                        enabled = false,
-                        onClick = {},
-                    ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.onPrimary,
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(stringResource(R.string.bug_report_sending))
-                    }
-                    bugReportSubmission.submitted -> TextButton(onClick = { detailsOpen = false }) {
-                        Text(stringResource(R.string.stream_panel_done))
-                    }
-                    !appLocale.bugReportsAllowed -> Button(
-                        onClick = { setAndroidAppLanguage(context, ANDROID_APP_LANGUAGE_ENGLISH) },
-                    ) {
-                        Text(stringResource(R.string.bug_report_use_english))
-                    }
-                    !androidBugReportsAllowed(update, bugReportVersionCheck) -> when {
-                        update.status == AndroidUpdateStatus.Available ||
-                            bugReportVersionCheck.status == AndroidBugReportVersionCheckStatus.UpdateRequired ->
-                            Button(onClick = onOpenUpdate) {
-                                Text(stringResource(R.string.bug_report_update_play))
-                            }
-                        bugReportVersionCheck.status == AndroidBugReportVersionCheckStatus.Checking -> Button(
-                            enabled = false,
-                            onClick = {},
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.onPrimary,
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(stringResource(R.string.bug_report_checking_play))
-                        }
-                        else -> Button(onClick = onBugReportVersionCheck) {
-                            Text(stringResource(R.string.bug_report_retry_version))
-                        }
-                    }
-                    else -> Button(
-                        onClick = {
-                            onBugReportReset()
-                            detailsOpen = false
-                            reportConfirmationOpen = true
-                        },
-                    ) {
-                        Text(if (bugReportSubmission.error == null) "Send to developer" else "Try again")
-                    }
-                }
-            },
-            dismissButton = {
-                if (!bugReportSubmission.uploading && !bugReportSubmission.submitted) {
-                    TextButton(onClick = { detailsOpen = false }) {
-                        Text(stringResource(R.string.action_close))
-                    }
-                }
-            },
-        )
-    }
-
-    if (reportConfirmationOpen) {
-        AlertDialog(
-            onDismissRequest = {
-                reportConfirmationOpen = false
-                detailsOpen = true
-            },
-            title = { Text(stringResource(R.string.stream_diag_confirm_title)) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        stringResource(R.string.stream_diag_confirm_body),
-                    )
-                    BugReportDataDisclosure(
-                        includeTypedTextWarning = false,
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        reportConfirmationOpen = false
-                        onBugReportSubmit(developerReport.title, developerReport.description)
-                        detailsOpen = true
-                    },
-                ) {
-                    Text(stringResource(R.string.stream_diag_send))
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        reportConfirmationOpen = false
-                        detailsOpen = true
-                    },
-                ) {
-                    Text(stringResource(R.string.action_cancel))
-                }
-            },
-        )
-    }
-}
-
-internal enum class ActiveStreamModeChangeKind {
-    Resolution,
-    Codec,
-    Fps,
-    Bitrate,
-    Hdr,
-    Color,
-    L4S,
-    Sharpening,
-}
-
-internal data class ActiveStreamModeDisplayChange(
-    val label: String,
-    val requestedValue: String,
-    val actualValue: String,
-    val kind: ActiveStreamModeChangeKind,
-)
-
-/**
- * Changes the player is worth interrupting for.
- *
- * Resolution and colour-depth negotiation and sharpening compatibility adjustments stay in
- * diagnostics without raising an in-stream notice or prompting for a developer report.
- */
-private val SILENT_ACTIVE_STREAM_MODE_CHANGES = setOf(
-    ActiveStreamModeChangeKind.Resolution,
-    ActiveStreamModeChangeKind.Color,
-    ActiveStreamModeChangeKind.Sharpening,
-)
-
-internal fun activeStreamModeNoticeChanges(status: ActiveStreamModeStatus): List<ActiveStreamModeDisplayChange> =
-    activeStreamModeDisplayChanges(status).filterNot { it.kind in SILENT_ACTIVE_STREAM_MODE_CHANGES }
-
-internal fun activeStreamModeDisplayChanges(status: ActiveStreamModeStatus): List<ActiveStreamModeDisplayChange> {
-    val requested = status.requestedProfile
-    val actual = status.transportProfile
-    return buildList {
-        if (status.requestedResolution != status.displayedResolution) {
-            add(
-                ActiveStreamModeDisplayChange(
-                    label = "Resolution",
-                    requestedValue = formatRuntimeResolution(status.requestedResolution),
-                    actualValue = formatRuntimeResolution(status.displayedResolution),
-                    kind = ActiveStreamModeChangeKind.Resolution,
-                ),
-            )
-        }
-        if (requested.codec != actual.codec) {
-            add(
-                ActiveStreamModeDisplayChange(
-                    "Codec",
-                    requested.codec.name,
-                    actual.codec.name,
-                    ActiveStreamModeChangeKind.Codec,
-                ),
-            )
-        }
-        if (requested.fps != actual.fps) {
-            add(
-                ActiveStreamModeDisplayChange(
-                    "FPS",
-                    requested.fps.toString(),
-                    actual.fps.toString(),
-                    ActiveStreamModeChangeKind.Fps,
-                ),
-            )
-        }
-        if (requested.maxBitrateMbps != actual.maxBitrateMbps) {
-            add(
-                ActiveStreamModeDisplayChange(
-                    "Bitrate",
-                    "${requested.maxBitrateMbps} Mbps",
-                    "${actual.maxBitrateMbps} Mbps",
-                    ActiveStreamModeChangeKind.Bitrate,
-                ),
-            )
-        }
-        if (requested.hdrEnabled != actual.hdrEnabled) {
-            add(
-                ActiveStreamModeDisplayChange(
-                    "HDR",
-                    requested.hdrEnabled.onOffLabel(),
-                    actual.hdrEnabled.onOffLabel(),
-                    ActiveStreamModeChangeKind.Hdr,
-                ),
-            )
-        }
-        if (requested.colorQuality != actual.colorQuality) {
-            add(
-                ActiveStreamModeDisplayChange(
-                    "Color",
-                    requested.colorQuality.label,
-                    actual.colorQuality.label,
-                    ActiveStreamModeChangeKind.Color,
-                ),
-            )
-        }
-        if (requested.enableL4S != actual.enableL4S) {
-            add(
-                ActiveStreamModeDisplayChange(
-                    "L4S",
-                    requested.enableL4S.onOffLabel(),
-                    actual.enableL4S.onOffLabel(),
-                    ActiveStreamModeChangeKind.L4S,
-                ),
-            )
-        }
-        if (requested.streamSharpeningEnabled != actual.streamSharpeningEnabled) {
-            add(
-                ActiveStreamModeDisplayChange(
-                    "Sharpening",
-                    requested.streamSharpeningEnabled.onOffLabel(),
-                    actual.streamSharpeningEnabled.onOffLabel(),
-                    ActiveStreamModeChangeKind.Sharpening,
-                ),
-            )
-        }
-    }
-}
-
-internal fun Boolean.onOffLabel(): String = if (this) "On" else "Off"
-
-internal data class ActiveStreamModeCauseAssessment(
-    val summary: String,
-)
-
-internal fun activeStreamModeCauseAssessment(
-    status: ActiveStreamModeStatus,
-    recoveryReason: String?,
-): ActiveStreamModeCauseAssessment {
-    val requestedCodec = status.requestedProfile.codec.name
-    val actualCodec = status.transportProfile.codec.name
-    val primaryChange = activeStreamModeDisplayChanges(status).firstOrNull()
-    val saferProfileSummary = primaryChange?.let {
-        "a safer profile (${it.label} ${it.requestedValue} to ${it.actualValue})"
-    } ?: "a safer live profile"
-    val recordedReason = recoveryReason?.trim()?.takeIf(String::isNotEmpty)
-    val lowerReason = recordedReason?.lowercase(Locale.US).orEmpty()
-    val summary = when {
-        "did not negotiate" in lowerReason ->
-            "WebRTC could not negotiate the requested $requestedCodec codec for this connection, so OpenNOW retried the local video transport with $actualCodec."
-        "video offer" in lowerReason ->
-            "The session did not provide a video offer before the startup timeout, so OpenNOW retried the local video transport with $actualCodec."
-        "no frame rendered" in lowerReason || "first video frame" in lowerReason ->
-            "Video data arrived, but the device did not render a frame before the recovery timeout. OpenNOW applied $saferProfileSummary to restore video."
-        "decoder stalled" in lowerReason || "media stall" in lowerReason ->
-            "The device decoder stopped producing video frames during startup. OpenNOW applied $saferProfileSummary while keeping the same cloud session."
-        "decoded at" in lowerReason ->
-            "The decoder produced an unexpected output size for the requested stream mode, so OpenNOW tried the $actualCodec transport profile. Recorded detail: $recordedReason"
-        status.resolutionSource == StreamResolutionChangeSource.ServerNegotiatedFallback ->
-            "The cloud server selected ${status.displayedResolution} instead of the requested ${status.requestedResolution}. This was a server/session negotiation decision, not a change to your saved setting."
-        status.resolutionSource == StreamResolutionChangeSource.ProviderOrGameModeChange ->
-            "The decoded stream changed to ${status.displayedResolution} after startup without matching the server's initial mode. This points to a game or cloud-provider output-mode change."
-        status.profileChangeSource == ActiveStreamProfileChangeSource.ResumedSession ->
-            "OpenNOW resumed an existing cloud session using its previous stream settings. Start a new session to request your saved profile."
-        recordedReason != null ->
-            "OpenNOW recorded this recovery reason: $recordedReason"
-        else ->
-            "The active stream profile differs from the requested profile. No video recovery event was recorded."
-    }
-    return ActiveStreamModeCauseAssessment(summary)
-}
-
-internal data class ActiveStreamModeDeveloperReport(
-    val title: String,
-    val description: String,
-)
-
-internal fun activeStreamModeDeveloperReport(
-    status: ActiveStreamModeStatus,
-    recoveryReason: String?,
-): ActiveStreamModeDeveloperReport {
-    val changes = activeStreamModeDisplayChanges(status)
-    val primary = activeStreamModeNoticeChanges(status).firstOrNull() ?: changes.first()
-    val cause = activeStreamModeCauseAssessment(status, recoveryReason)
-    val titlePrefix = when {
-        status.profileChangeSource == ActiveStreamProfileChangeSource.ResumedSession -> "Resumed stream profile"
-        status.safeVideoRecoveryActive || status.resolutionSource != null -> "Automatic stream change"
-        else -> "Stream profile difference"
-    }
-    return ActiveStreamModeDeveloperReport(
-        title = "$titlePrefix: ${primary.label} ${primary.requestedValue} to ${primary.actualValue}",
-        description = buildString {
-            appendLine("OpenNOW observed a difference between the requested and active stream profiles.")
-            appendLine()
-            appendLine("Cause assessment:")
-            appendLine(cause.summary)
-            appendLine()
-            appendLine("Requested to actual changes:")
-            changes.forEach { change ->
-                appendLine("- ${change.label}: ${change.requestedValue} -> ${change.actualValue}")
-            }
-            recoveryReason?.trim()?.takeIf(String::isNotEmpty)?.let { reason ->
-                appendLine()
-                appendLine("Recorded recovery event:")
-                appendLine(reason)
-            }
-            appendLine()
-            append("Sent from the in-stream profile-change notice. The user's saved stream settings were not changed.")
-        },
-    )
 }
 
 @Composable

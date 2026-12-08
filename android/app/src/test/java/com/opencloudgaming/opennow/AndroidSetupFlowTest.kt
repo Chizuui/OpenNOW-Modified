@@ -210,13 +210,16 @@ class AndroidSetupFlowTest {
         assertEquals(
             listOf(
                 StreamStatusItem.Keyboard,
+                StreamStatusItem.TouchControls,
                 StreamStatusItem.Fps,
                 StreamStatusItem.Ping,
                 StreamStatusItem.Bitrate,
                 StreamStatusItem.Battery,
                 StreamStatusItem.SessionBattery,
                 StreamStatusItem.Playtime,
+                StreamStatusItem.Clock,
                 StreamStatusItem.Connection,
+                StreamStatusItem.WifiSsid,
                 StreamStatusItem.Resolution,
                 StreamStatusItem.Codec,
                 StreamStatusItem.Server,

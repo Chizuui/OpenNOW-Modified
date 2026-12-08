@@ -12,6 +12,37 @@ Open it from Android Studio with **File > Open > `OpenNOW/android`**. Android St
 
 Release and debug builds include `arm64-v8a`, `armeabi-v7a`, and `x86_64`. The `armeabi-v7a` slice supports 32-bit ARM phones and 32-bit Android TV firmware. OpenNOW recommends 720p/30 FPS/12 Mbps for 32-bit processes and memory-constrained TVs, and warns when a custom profile exceeds that recommendation without overriding the user's selection.
 
+## Boosteroid in APK builds
+
+OpenNOW uses the same Store, Library, and Settings for both services. To add or switch an
+account, open **Settings → Accounts**. The sign-in screen also offers both services on direct
+APKs. Boosteroid uses a blue-purple cloud and has separate credentials, catalog and sessions.
+
+Google Play bundles omit the Boosteroid provider code.
+For custom bundle tasks, pass `-Pdistribution=play-store`.
+
+## Ads and appearance customization
+
+The handset and tablet Store and Library request a compact Native Advanced ad when the tab is
+visible. Space UI has a top Library ad and inline ads in the Library and expanded Discover grid.
+Inline slots fall after complete rows at least 30 games apart and stay collapsed until filled.
+Catalog requests are limited to two concurrent loads and ads scroll with the content.
+Top cards share the **Store** ad unit, and inline catalog cards use a separate native ad unit.
+Set both units' media type to **Image** in AdMob. Release builds request OpenNOW's live units after
+Google's consent SDK allows it. Debug builds default to Google's sample units.
+Use `./gradlew :app:assembleDebug -PadMobLive=true` when a debug APK needs the live units.
+Configure the app's consent messages in AdMob's **Privacy & messaging** before shipping.
+Catalog ads prefetch and can appear while users scroll. The Store and Library can show ads while a
+queue is minimized, unless NVIDIA requires a sponsor ad. Catalog ads pause during rig setup,
+connection, and gameplay.
+
+On phones and tablets, one completed opt-in **Colours** rewarded ad unlocks colours and
+backgrounds for that installation in Settings and first-run setup. The unlock and the startup
+notice dismissal survive restarts, updates, and settings resets. Android TV keeps its appearance
+controls available because the ads SDK does not support it.
+In AdMob, enable only video for **Colours** and turn off ad pods to limit a rewarded impression
+to one video.
+
 ## Release Notes and First-Install Defaults
 
 - Edit `changelogs.json` in this folder for each version code. See `docs/changelogs.md` for the note format.
@@ -72,9 +103,9 @@ FEC/NACK recovery, Opus audio, and native SCTP keyboard/mouse/gamepad input. And
 hardware decoder and renderer. Input and encoded-media queues are bounded. Reconnects retain the
 cloud session; only the existing explicit End Session action owns cloud-session termination.
 
-Microphone upstream uses 48 kHz Opus with 20 ms frames and RED redundancy on the encrypted
-bundle. Capture follows microphone permission, foreground-service, mute, and attachment lifecycle;
-muting releases the recorder and clears redundant speech on resume. Native game touch uses reliable
+Microphone upstream uses plain 48 kHz Opus with 10 ms mono frames on the encrypted bundle.
+Capture follows microphone permission, foreground-service, mute, and attachment lifecycle.
+Muting releases the recorder and revokes pending microphone packets. Native game touch uses reliable
 control messages, and received rumble uses the existing vibration switch and controller/device routing.
 On-screen gamepad and touch mouse continue to use ordinary gamepad/mouse packets. A previously allocated WebRTC session might not provide an NVST endpoint;
 the app reports this and retains that session rather than terminating or replacing it.

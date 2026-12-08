@@ -100,7 +100,7 @@ class GfnApiTest {
         assertFalse(StreamSettings(resolution = "1376x640", aspectRatio = "19.5:9").prefersDesktopWebRtcCloudMatchMode())
         for ((base, mode, expected) in listOf(
             Triple("https://np-frk-07.cloudmatchbeta.nvidiagrid.net", GfnAppLaunchMode.TOUCH_FRIENDLY, "ANDROID" to "BROWSER"),
-            Triple("https://my-yes.yes.geforcenow.nvidiagrid.net", GfnAppLaunchMode.GAMEPAD_FRIENDLY, "WINDOWS" to "NATIVE"),
+            Triple("https://my-yes.yes.geforcenow.nvidiagrid.net", GfnAppLaunchMode.GAMEPAD_FRIENDLY, "ANDROID" to "BROWSER"),
         )) {
             val headers = cloudMatchHeaders("token", "client", "device", includeOrigin = true,
                 streamingBaseUrl = base, appLaunchMode = mode,
@@ -832,7 +832,9 @@ class GfnApiTest {
             "https://my-yes.yes.geforcenow.nvidiagrid.net" to false,
         )) {
             for (launchMode in listOf(GfnAppLaunchMode.GAMEPAD_FRIENDLY, GfnAppLaunchMode.TOUCH_FRIENDLY)) {
-                val webRtc = nvidia || launchMode == GfnAppLaunchMode.TOUCH_FRIENDLY
+                // Non-NVST beta and YES allocations both use the browser identity; YES native
+                // identities suppress WebRTC offers (see cloudMatchClientIdentity).
+                val webRtc = true
                 val headers = cloudMatchHeaders(
                     token = "token",
                     clientId = "client",
@@ -867,7 +869,8 @@ class GfnApiTest {
                 assertEquals(1376, monitor.getValue("widthInPixels").jsonPrimitive.int)
                 assertEquals(640, monitor.getValue("heightInPixels").jsonPrimitive.int)
                 assertEquals(60, monitor.getValue("framesPerSecond").jsonPrimitive.int)
-                assertEquals(if (webRtc) 0 else 100, monitor.getValue("dpi").jsonPrimitive.int)
+                // YES claims always carry the desktop monitor descriptor (dpi=100); see monitorSettings.
+                assertEquals(if (nvidia) 0 else 100, monitor.getValue("dpi").jsonPrimitive.int)
                 assertEquals("1", data.getValue("streamerVersion").jsonPrimitive.content)
                 assertEquals("1.0", data.getValue("sdkVersion").jsonPrimitive.content)
                 assertEquals(1, data.getValue("enhancedStreamMode").jsonPrimitive.int)
