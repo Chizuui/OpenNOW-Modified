@@ -20,6 +20,46 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GfnApiTest {
+    @Test fun paidNvidiaSessionsKeepGraphicsSettingsAcrossInputModesAndTransports() {
+        val profile = StreamSettings(
+            resolution = "1680x720", aspectRatio = "21:9", fps = 60,
+            codec = VideoCodec.H265, colorQuality = ColorQuality.TenBit420, maxBitrateMbps = 35,
+        )
+        for (settings in listOf(
+            profile.eligibleForAndroidLaunch(SubscriptionInfo(membershipTier = "PERFORMANCE"), null, false),
+            profile.eligibleForAndroidLaunch(null, "ULTIMATE", false),
+        )) {
+            for (mode in listOf(GfnAppLaunchMode.TOUCH_FRIENDLY, GfnAppLaunchMode.GAMEPAD_FRIENDLY)) {
+                for (nvst in listOf(false, true)) {
+                    val request = buildMinimalClaimRequestBody(
+                        "123", "device", settings.copy(experimentalNvst = nvst),
+                        streamingBaseUrl = "https://prod.cloudmatchbeta.nvidiagrid.net", appLaunchMode = mode,
+                    ).getValue("sessionRequestData").jsonObject
+                    assertTrue("mode=$mode nvst=$nvst", request.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
+                    assertEquals(mode, request.getValue("appLaunchMode").jsonPrimitive.int)
+                    val monitor = request.getValue("clientRequestMonitorSettings").jsonArray.single().jsonObject
+                    assertEquals(1680, monitor.getValue("widthInPixels").jsonPrimitive.int)
+                    assertEquals(720, monitor.getValue("heightInPixels").jsonPrimitive.int)
+                }
+            }
+        }
+    }
+
+    @Test fun freeAndAllianceTouchSessionsRequestGraphicsPersistence() {
+        val paid = StreamSettings().eligibleForAndroidLaunch(null, "PERFORMANCE", false)
+        val free = paid.eligibleForAndroidLaunch(SubscriptionInfo(membershipTier = "FREE"), null, false)
+        for ((settings, base) in listOf(
+            free to "https://prod.cloudmatchbeta.nvidiagrid.net",
+            StreamSettings() to "https://prod.cloudmatchbeta.nvidiagrid.net",
+            paid to "https://my-yes.yes.geforcenow.nvidiagrid.net",
+        )) {
+            val request = buildMinimalClaimRequestBody(
+                "123", "device", settings, streamingBaseUrl = base, appLaunchMode = GfnAppLaunchMode.TOUCH_FRIENDLY,
+            ).getValue("sessionRequestData").jsonObject
+            assertTrue(request.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
+        }
+    }
+
     @Test fun websiteModeKeepsStandardResolutionMobileBrowserAllocation() {
         // 2.3.4 advertised Windows/DESKTOP for the free 1680x720 website profile;
         // the reported session then returned and decoded 1366x768 instead of ultrawide.
@@ -150,6 +190,17 @@ class GfnApiTest {
         assertEquals("apps.gxn.nvidia.com", fallback?.host)
         assertEquals(primary.encodedPath, fallback?.encodedPath)
         assertEquals(primary.encodedQuery, fallback?.encodedQuery)
+    }
+
+    @Test
+    fun blockedCatalogResponseDoesNotExposeTheErrorPageOrRejectSavedCredentials() {
+        val page = "<!DOCTYPE HTML><title>ERROR: The request could not be satisfied</title>"
+        val error = runCatching { parseGfnGraphQlResponse(403, page, "GFN GraphQL") }.exceptionOrNull()
+        assertTrue(error is GfnGraphQlBlockedException)
+        assertFalse(error?.message.orEmpty().contains("<"))
+        val forbidden = runCatching { parseGfnGraphQlResponse(403, """{"error":"Forbidden"}""", "GFN GraphQL") }
+        assertTrue(forbidden.exceptionOrNull() is IllegalStateException)
+        assertEquals(buildJsonObject {}, parseGfnGraphQlResponse(200, "{}", "GFN GraphQL"))
     }
 
     @Test
@@ -565,7 +616,7 @@ class GfnApiTest {
         assertEquals(JsonNull, monitor.getValue("hdr10PlusGamingData"))
         assertEquals("browser", sessionRequestData.getValue("clientPlatformName").jsonPrimitive.content)
         assertEquals(2, sessionRequestData.getValue("appLaunchMode").jsonPrimitive.int)
-        assertEquals(false, sessionRequestData.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
+        assertEquals(true, sessionRequestData.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
         assertEquals(1920, physicalResolution.getValue("horizontalPixels").jsonPrimitive.int)
         assertEquals(1080, physicalResolution.getValue("verticalPixels").jsonPrimitive.int)
     }
@@ -772,6 +823,48 @@ class GfnApiTest {
         assertTrue(headers["User-Agent"].orEmpty().contains("GFN-PC/22.0"))
         assertTrue(headers["User-Agent"].orEmpty().contains("Android"))
         assertEquals("https://play.geforcenow.com", headers["Origin"])
+    }
+
+    @Test
+    fun digWebRtcLaunchAndResumeMatchTheRequestedTransportOnPhoneAndTv() {
+        for (base in listOf("https://latam-north.dig.geforcenow.nvidiagrid.net", "https://prod.dig.geforcenow.nvidiagrid.net")) {
+            for (tv in listOf(false, true)) {
+                for (settings in listOf(
+                    StreamSettings(resolution = "1376x640", aspectRatio = "19.5:9", fps = 60),
+                    StreamSettings(resolution = "1920x1080", fps = 60),
+                    StreamSettings(resolution = "2560x1440", fps = 60),
+                )) {
+                    val desktop = settings.prefersDesktopWebRtcCloudMatchMode()
+                    val headers = cloudMatchHeaders("token", "client", "device", true, base,
+                        appLaunchMode = GfnAppLaunchMode.GAMEPAD_FRIENDLY, isAndroidTv = tv,
+                        preferNativeDesktopMode = settings.requiresNativeDesktopCloudMatchMode(),
+                        preferDesktopWebRtcMode = desktop)
+                    assertEquals("WEBRTC", headers["nv-client-streamer"])
+                    assertEquals("BROWSER", headers["nv-client-type"])
+                    assertEquals(if (desktop) "DESKTOP" else "PHONE", headers["nv-device-type"])
+                    assertTrue(headers["User-Agent"].orEmpty().contains("Chrome/"))
+                    val data = buildMinimalClaimRequestBody("123", "device", settings, streamingBaseUrl = base,
+                        isAndroidTv = tv).getValue("sessionRequestData").jsonObject
+                    assertEquals("browser", data.getValue("clientPlatformName").jsonPrimitive.content)
+                    assertFalse(data.getValue("secureRTSPSupported").jsonPrimitive.boolean)
+                    val monitor = data.getValue("clientRequestMonitorSettings").jsonArray.single().jsonObject
+                    assertEquals(streamResolutionPixels(settings).first, monitor.getValue("widthInPixels").jsonPrimitive.int)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun digRoutingPreservesNativeAndUnrelatedRequests() {
+        val base = "https://latam-north.dig.geforcenow.nvidiagrid.net"
+        val mode = GfnAppLaunchMode.GAMEPAD_FRIENDLY
+        assertEquals("NATIVE", cloudMatchHeaders("token", "client", "device", true, base)["nv-client-type"])
+        assertEquals("NATIVE", cloudMatchHeaders("token", "client", "device", true, base, mode,
+            preferNvstTransport = true)["nv-client-type"])
+        assertEquals("NATIVE", cloudMatchHeaders("token", "client", "device", true, base, mode,
+            preferNativeDesktopMode = true)["nv-client-type"])
+        assertEquals("NATIVE", cloudMatchHeaders("token", "client", "device", true,
+            "$base.example.org", mode)["nv-client-type"])
     }
 
     @Test
@@ -1105,7 +1198,7 @@ class GfnApiTest {
         assertEquals("PHONE", headers["nv-device-type"])
         assertEquals("browser", requestData.getValue("clientPlatformName").jsonPrimitive.content)
         assertEquals(GfnAppLaunchMode.GAMEPAD_FRIENDLY, requestData.getValue("appLaunchMode").jsonPrimitive.int)
-        assertFalse(requestData.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
+        assertTrue(requestData.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
 
         val allianceHeaders = cloudMatchHeaders(
             token = "token",
@@ -1295,7 +1388,7 @@ class GfnApiTest {
     }
 
     @Test
-    fun claimRequestSuppressesHdrColorMetadataWhileKillSwitchIsActive() {
+    fun claimRequestAdvertisesHdrAndActualDisplayLuminance() {
         val settings = StreamSettings(
             resolution = "1920x1080",
             codec = VideoCodec.H265,
@@ -1310,14 +1403,18 @@ class GfnApiTest {
             .getValue("clientRequestMonitorSettings").jsonArray.single().jsonObject
         val features = sessionRequestData.getValue("requestedStreamingFeatures").jsonObject
 
-        assertEquals(0, monitor.getValue("sdrHdrMode").jsonPrimitive.int)
-        assertEquals(JsonNull, monitor.getValue("displayData"))
-        assertEquals(false, features.getValue("trueHdr").jsonPrimitive.boolean)
+        assertEquals(1, monitor.getValue("sdrHdrMode").jsonPrimitive.int)
+        val display = monitor.getValue("displayData").jsonObject
+        assertEquals(650f, display.getValue("desiredContentMaxLuminance").jsonPrimitive.float)
+        assertEquals(0.005f, display.getValue("desiredContentMinLuminance").jsonPrimitive.float)
+        assertEquals(280f, display.getValue("desiredContentMaxFrameAverageLuminance").jsonPrimitive.float)
+        assertEquals(true, features.getValue("trueHdr").jsonPrimitive.boolean)
         assertEquals(10, features.getValue("bitDepth").jsonPrimitive.int)
         assertEquals(2, features.getValue("sdrColorSpace").jsonPrimitive.int)
-        assertEquals(0, features.getValue("hdrColorSpace").jsonPrimitive.int)
-        assertEquals(0, sessionRequestData.getValue("sdrHdrMode").jsonPrimitive.int)
-        assertEquals(JsonNull, sessionRequestData.getValue("clientDisplayHdrCapabilities"))
+        assertEquals(4, features.getValue("hdrColorSpace").jsonPrimitive.int)
+        assertEquals(1, sessionRequestData.getValue("sdrHdrMode").jsonPrimitive.int)
+        val capabilities = sessionRequestData.getValue("clientDisplayHdrCapabilities").jsonObject
+        assertEquals(1, capabilities.getValue("hdrEdrSupportedFlagsInUint32").jsonPrimitive.int)
     }
 
     @Test
@@ -1633,12 +1730,12 @@ class GfnApiTest {
         val sessionRequestData = body.getValue("sessionRequestData").jsonObject
 
         assertEquals("browser", sessionRequestData.getValue("clientPlatformName").jsonPrimitive.content)
-        assertEquals(false, sessionRequestData.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
+        assertEquals(true, sessionRequestData.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
         assertEquals(100, sessionRequestData.getValue("clientRequestMonitorSettings").jsonArray.single().jsonObject.getValue("dpi").jsonPrimitive.int)
     }
 
     @Test
-    fun shieldFourKHdrClaimUsesDesktopAllocationButSuppressesHdr() {
+    fun shieldFourKHdrClaimUsesDesktopAllocationAndMain10() {
         val settings = StreamSettings(
             resolution = "3840x2160",
             aspectRatio = "16:9",
@@ -1646,6 +1743,7 @@ class GfnApiTest {
             codec = VideoCodec.H265,
             colorQuality = ColorQuality.TenBit420,
             hdrEnabled = true,
+            hdrDisplay = HdrDisplayProfile(650f, 0.005f, 280f),
         )
         val body = buildMinimalClaimRequestBody(
             appId = "123",
@@ -1666,12 +1764,12 @@ class GfnApiTest {
         assertEquals(3840, monitor.getValue("widthInPixels").jsonPrimitive.int)
         assertEquals(2160, monitor.getValue("heightInPixels").jsonPrimitive.int)
         assertEquals(60, monitor.getValue("framesPerSecond").jsonPrimitive.int)
-        assertEquals(0, monitor.getValue("sdrHdrMode").jsonPrimitive.int)
+        assertEquals(1, monitor.getValue("sdrHdrMode").jsonPrimitive.int)
         assertEquals(0, monitor.getValue("monitorId").jsonPrimitive.int)
         assertEquals(100, monitor.getValue("dpi").jsonPrimitive.int)
         assertEquals(10, features.getValue("bitDepth").jsonPrimitive.int)
-        assertEquals(false, features.getValue("trueHdr").jsonPrimitive.boolean)
-        assertEquals(0, features.getValue("hdrColorSpace").jsonPrimitive.int)
+        assertEquals(true, features.getValue("trueHdr").jsonPrimitive.boolean)
+        assertEquals(4, features.getValue("hdrColorSpace").jsonPrimitive.int)
     }
 
     @Test
@@ -1695,7 +1793,7 @@ class GfnApiTest {
         val monitor = sessionRequestData.getValue("clientRequestMonitorSettings").jsonArray.single().jsonObject
 
         assertEquals("browser", sessionRequestData.getValue("clientPlatformName").jsonPrimitive.content)
-        assertEquals(false, sessionRequestData.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
+        assertEquals(true, sessionRequestData.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
         assertEquals(2560, monitor.getValue("widthInPixels").jsonPrimitive.int)
         assertEquals(1440, monitor.getValue("heightInPixels").jsonPrimitive.int)
         assertEquals(60, monitor.getValue("framesPerSecond").jsonPrimitive.int)
@@ -1715,7 +1813,7 @@ class GfnApiTest {
         ).getValue("sessionRequestData").jsonObject
 
         assertEquals("browser", sessionRequestData.getValue("clientPlatformName").jsonPrimitive.content)
-        assertEquals(false, sessionRequestData.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
+        assertEquals(true, sessionRequestData.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
     }
 
     @Test
@@ -1753,7 +1851,7 @@ class GfnApiTest {
         val sessionRequestData = body.getValue("sessionRequestData").jsonObject
 
         assertEquals("browser", sessionRequestData.getValue("clientPlatformName").jsonPrimitive.content)
-        assertEquals(false, sessionRequestData.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
+        assertEquals(true, sessionRequestData.getValue("enablePersistingInGameSettings").jsonPrimitive.boolean)
         val monitor = sessionRequestData.getValue("clientRequestMonitorSettings").jsonArray.single().jsonObject
         assertEquals(0, monitor.getValue("dpi").jsonPrimitive.int)
         assertEquals(2560, monitor.getValue("widthInPixels").jsonPrimitive.int)

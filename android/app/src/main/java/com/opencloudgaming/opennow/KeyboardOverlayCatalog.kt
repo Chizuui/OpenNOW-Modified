@@ -21,6 +21,10 @@ internal data class KeyboardButtonOption(
     val category: KeyboardButtonCategory,
     val keyCode: Int? = null,
     val mouseButton: Int? = null,
+    val wheelDelta: Int? = null,
+    val shift: Boolean = false,
+    val parts: List<KeyboardButtonOption> = emptyList(),
+    val wheel: Boolean = false,
 )
 
 private fun keyOption(
@@ -34,15 +38,20 @@ private fun keyOption(
 private fun mouseOption(id: String, label: String, capLabel: String, button: Int) =
     KeyboardButtonOption(id, label, capLabel, KeyboardButtonCategory.Mouse, mouseButton = button)
 
+private fun wheelOption(id: String, label: String, capLabel: String, delta: Int) =
+    KeyboardButtonOption(id, label, capLabel, KeyboardButtonCategory.Mouse, wheelDelta = delta)
+
 /**
  * The catalog contains regular PC keyboard keys that the native stream protocol can encode,
- * plus the three standard mouse buttons. The picker can add the same action more than once.
+ * plus mouse buttons and one-notch wheel actions. The picker can add an action more than once.
  */
 internal val keyboardButtonCatalog: List<KeyboardButtonOption> by lazy {
     buildList {
         add(mouseOption("mouse_left", "Mouse left button", "LMB", 1))
         add(mouseOption("mouse_middle", "Mouse middle button", "MMB", 2))
         add(mouseOption("mouse_right", "Mouse right button", "RMB", 3))
+        add(wheelOption("mouse_wheel_up", "Mouse scroll up", "SCR ↑", 120))
+        add(wheelOption("mouse_wheel_down", "Mouse scroll down", "SCR ↓", -120))
 
         addAll(('A'..'Z').map { letter ->
             val index = letter - 'A'
@@ -90,6 +99,8 @@ internal val keyboardButtonCatalog: List<KeyboardButtonOption> by lazy {
         add(keyOption("num_lock", "Num Lock", "NUM", KeyboardButtonCategory.Modifiers, KeyEvent.KEYCODE_NUM_LOCK))
         add(keyOption("scroll_lock", "Scroll Lock", "SCRL", KeyboardButtonCategory.Modifiers, KeyEvent.KEYCODE_SCROLL_LOCK))
 
+        add(KeyboardButtonOption("symbol_tilde", "Tilde (~)", "~", KeyboardButtonCategory.Symbols,
+            keyCode = KeyEvent.KEYCODE_GRAVE, shift = true))
         val symbols = listOf(
             Triple("minus", "-", KeyEvent.KEYCODE_MINUS),
             Triple("equals", "=", KeyEvent.KEYCODE_EQUALS),
@@ -122,11 +133,11 @@ internal val keyboardButtonCatalog: List<KeyboardButtonOption> by lazy {
     }
 }
 
-private val keyboardButtonCatalogById: Map<String, KeyboardButtonOption> by lazy {
+internal val keyboardButtonCatalogById: Map<String, KeyboardButtonOption> by lazy {
     keyboardButtonCatalog.associateBy(KeyboardButtonOption::id)
 }
 
-internal fun keyboardButtonOption(actionId: String): KeyboardButtonOption? = keyboardButtonCatalogById[actionId]
+internal fun keyboardButtonOption(actionId: String): KeyboardButtonOption? = keyboardButtonCatalogById[actionId] ?: keyboardProgram(actionId)
 
 internal fun keyboardButtonCategoryLabelRes(category: KeyboardButtonCategory): Int = when (category) {
     KeyboardButtonCategory.Mouse -> R.string.keyboard_overlay_category_mouse

@@ -2,7 +2,13 @@ package com.opencloudgaming.opennow
 
 enum class StreamSessionRecoveryMode {
     RefreshSession,
+    RefreshWebRtcPeer,
     ResumeNvstAttachment,
+    ResumeWebRtcAttachment,
+    ;
+
+    internal val requiresResume: Boolean
+        get() = this == ResumeNvstAttachment || this == ResumeWebRtcAttachment
 }
 
 data class StreamSessionRecoveryRequest(

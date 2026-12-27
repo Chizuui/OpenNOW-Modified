@@ -14,6 +14,7 @@ internal const val APP_MONETIZATION_PREFS_NAME = "opennow_monetization"
 
 /** No-ads distribution: MobileAds is never initialized/requested and appearance is not ad-gated. */
 internal const val ADS_ENABLED = false
+private const val SUPPORT_NOTICE_KEY = "support_notice_dismissed"
 private const val CUSTOMIZATION_UNLOCKED_KEY = "customization_unlocked"
 
 /** Installation-level grants and acknowledgements stay outside editable settings and exports. */
@@ -24,7 +25,7 @@ internal class AppMonetizationPreferences(context: Context) {
         get() = prefs.getBoolean(CUSTOMIZATION_UNLOCKED_KEY, false)
 
     val supportNoticeDismissed: Boolean
-        get() = prefs.getBoolean("support_notice_dismissed", false)
+        get() = prefs.getBoolean(SUPPORT_NOTICE_KEY, false)
 
     fun unlockCustomization() {
         prefs.edit().putBoolean(CUSTOMIZATION_UNLOCKED_KEY, true).apply()
@@ -34,8 +35,16 @@ internal class AppMonetizationPreferences(context: Context) {
         prefs.edit().remove(CUSTOMIZATION_UNLOCKED_KEY).apply()
     }
 
+    // This announcement explains the transition to ads for existing users. Persist the
+    // first-install decision so a later update cannot bring it back for new users.
+    fun initializeSupportNotice(wasUpdatedInstall: () -> Boolean) {
+        if (!prefs.contains(SUPPORT_NOTICE_KEY)) {
+            prefs.edit().putBoolean(SUPPORT_NOTICE_KEY, !wasUpdatedInstall()).apply()
+        }
+    }
+
     fun dismissSupportNotice() {
-        prefs.edit().putBoolean("support_notice_dismissed", true).apply()
+        prefs.edit().putBoolean(SUPPORT_NOTICE_KEY, true).apply()
     }
 
     fun flushBeforeReset() {
@@ -46,6 +55,8 @@ internal class AppMonetizationPreferences(context: Context) {
 
 /** Keep the user's existing appearance when an unrelated settings edit is applied while locked. */
 internal fun AppSettings.withAppearanceFrom(saved: AppSettings): AppSettings = copy(
+    expressiveUi = saved.expressiveUi,
+    liquidGlass = saved.liquidGlass,
     uiAccent = saved.uiAccent,
     dynamicColor = saved.dynamicColor,
     selectionEffectColors = saved.selectionEffectColors,
@@ -58,7 +69,11 @@ internal fun AppSettings.withAppearanceFrom(saved: AppSettings): AppSettings = c
 )
 
 internal val OpenNowUiState.canCustomizeAppearance: Boolean
-    get() = !ADS_ENABLED || androidTvProfile || appearanceCustomizationUnlocked
+    get() = !ADS_ENABLED || androidTvProfile || appearanceCustomizationUnlocked || adPolicy?.personalization == false
+
+/** Never erase an existing choice while the policy is pending or an exemption is offline. */
+internal fun AppSettings.forAppearanceAccess(unlocked: Boolean): AppSettings =
+    if (unlocked || interfaceStyle == InterfaceStyle.Default) this else withInterfaceStyle(InterfaceStyle.Default)
 
 @Composable
 internal fun SupportNoticeDialog(onDismiss: () -> Unit) {

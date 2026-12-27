@@ -37,7 +37,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -78,30 +77,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.min
 import kotlin.math.floor
-
-internal enum class LoginService { Nvidia, Boosteroid }
-
-@Composable
-internal fun LoginServiceSelector(
-    selected: LoginService?,
-    onNvidia: () -> Unit,
-    onBoosteroid: () -> Unit,
-    nvidiaChoice: (@Composable () -> Unit)? = null,
-) {
-    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        if (nvidiaChoice != null) nvidiaChoice()
-        else FilterChip(
-            selected = selected == LoginService.Nvidia,
-            onClick = onNvidia,
-            label = { Text(stringResource(R.string.login_service_nvidia)) },
-        )
-        FilterChip(
-            selected = selected == LoginService.Boosteroid,
-            onClick = onBoosteroid,
-            label = { Text(stringResource(R.string.boosteroid_name)) },
-        )
-    }
-}
 
 @Composable
 internal fun LoginScreen(state: OpenNowUiState, viewModel: OpenNowViewModel) {
@@ -187,36 +162,18 @@ internal fun LoginScreen(state: OpenNowUiState, viewModel: OpenNowViewModel) {
                     fontWeight = FontWeight.Bold,
                 )
                 Spacer(Modifier.height(if (compactForPhonePairing) 12.dp else 24.dp))
-                if (BOOSTEROID_AVAILABLE) {
-                    if (deviceLoginPrompt == null && !normalLoginBusy && !state.boosteroid.signingIn) {
-                        val showAllianceOptions = state.providers.size > 1 ||
-                            !state.selectedProvider.code.equals("NVIDIA", ignoreCase = true)
-                        LoginServiceSelector(
-                            selected = LoginService.Nvidia,
-                            onNvidia = {},
-                            onBoosteroid = viewModel::signInToBoosteroid,
-                            nvidiaChoice = if (showAllianceOptions) {
-                                {
-                                    ProviderPicker(
-                                        state.providers,
-                                        state.selectedProvider,
-                                        viewModel::selectProvider,
-                                        serviceName = stringResource(R.string.login_service_nvidia),
-                                    )
-                                }
-                            } else null,
-                        )
-                    }
-                } else {
+                // Additional cloud services are offered only through Settings → Add account.
+                val hasProviderChoice = state.providers.any { it.code != state.selectedProvider.code }
+                if (hasProviderChoice && deviceLoginPrompt == null && !normalLoginBusy) {
                     ProviderPicker(state.providers, state.selectedProvider, viewModel::selectProvider)
+                    Spacer(Modifier.height(if (compactForPhonePairing) 8.dp else 16.dp))
                 }
-                Spacer(Modifier.height(if (compactForPhonePairing) 8.dp else 16.dp))
                 deviceLoginPrompt?.let { prompt ->
                     DeviceLoginPanel(prompt = prompt, phase = state.launchPhase, onCancel = viewModel::cancelLogin)
                 } ?: Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Button(
                         onClick = { viewModel.login() },
-                        enabled = !normalLoginBusy && !state.boosteroid.signingIn,
+                        enabled = !normalLoginBusy && !state.partner.signingIn,
                         modifier = Modifier.focusRequester(signInFocusRequester),
                         colors = ButtonDefaults.buttonColors(
                             disabledContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.72f),
@@ -234,7 +191,6 @@ internal fun LoginScreen(state: OpenNowUiState, viewModel: OpenNowViewModel) {
                         Text(
                             when {
                                 state.launchPhase.isNotBlank() -> state.launchPhase
-                                BOOSTEROID_AVAILABLE -> stringResource(R.string.action_sign_in)
                                 preferDeviceCodeLogin -> stringResource(R.string.login_tv_start, state.selectedProvider.displayName)
                                 else -> stringResource(R.string.login_with_provider, state.selectedProvider.displayName)
                             },
@@ -557,6 +513,7 @@ internal fun DeviceLoginPanel(
     qrMaxSize: androidx.compose.ui.unit.Dp = 360.dp,
     preferLandscapeLayout: Boolean = false,
     focusCancelOnPrompt: Boolean = true,
+    autoOpen: Boolean = false,
 ) {
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
@@ -571,7 +528,26 @@ internal fun DeviceLoginPanel(
         prompt.verificationUriComplete ?: prompt.verificationUri
     }
     val qrContent = launchUrl
-    var urlActionMessage by remember(launchUrl) { mutableStateOf<String?>(null) }
+    var urlActionMessage by remember(prompt) { mutableStateOf<String?>(null) }
+    fun openSignIn() {
+        if (prompt.copyCodeOnOpen && autoOpen) {
+            val copied = context.copySignInCode(prompt.userCode)
+            val message = context.getString(
+                if (copied) R.string.xbox_code_copied else R.string.xbox_code_manual,
+            )
+            urlActionMessage = message
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+            openExternalUrl(context, launchUrl)
+        } else if (openExternalUrl(context, launchUrl)) {
+            urlActionMessage = "Opening sign-in URL"
+        } else {
+            clipboardManager.setText(AnnotatedString(launchUrl))
+            urlActionMessage = "URL copied"
+        }
+    }
+    LaunchedEffect(prompt, autoOpen) {
+        if (autoOpen) openSignIn()
+    }
     val qrCode = remember(qrContent, prompt.verificationUri) {
         QrCode.encodeText(qrContent) ?: QrCode.encodeText(prompt.verificationUri)
     }
@@ -606,12 +582,10 @@ internal fun DeviceLoginPanel(
                     phase = phase,
                     remainingSeconds = remainingSeconds,
                     urlActionMessage = urlActionMessage,
-                    onUrlActionMessage = { urlActionMessage = it },
+                    onOpenSignIn = ::openSignIn,
                     onCancel = onCancel,
                     focusRequester = initialFocusRequester,
                     focusCancel = focusCancelOnPrompt,
-                    context = context,
-                    clipboardManager = clipboardManager,
                     modifier = Modifier.weight(1.1f),
                     showTitle = true,
                 )
@@ -630,12 +604,10 @@ internal fun DeviceLoginPanel(
                     phase = phase,
                     remainingSeconds = remainingSeconds,
                     urlActionMessage = urlActionMessage,
-                    onUrlActionMessage = { urlActionMessage = it },
+                    onOpenSignIn = ::openSignIn,
                     onCancel = onCancel,
                     focusRequester = initialFocusRequester,
                     focusCancel = focusCancelOnPrompt,
-                    context = context,
-                    clipboardManager = clipboardManager,
                     showTitle = false,
                 )
             }
@@ -671,12 +643,10 @@ private fun DeviceLoginControls(
     phase: String,
     remainingSeconds: Int,
     urlActionMessage: String?,
-    onUrlActionMessage: (String) -> Unit,
+    onOpenSignIn: () -> Unit,
     onCancel: () -> Unit,
     focusRequester: FocusRequester,
     focusCancel: Boolean,
-    context: android.content.Context,
-    clipboardManager: androidx.compose.ui.platform.ClipboardManager,
     modifier: Modifier = Modifier,
     showTitle: Boolean = true,
 ) {
@@ -689,15 +659,7 @@ private fun DeviceLoginControls(
             Text(stringResource(R.string.login_tv_title), color = TextPrimary, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
         }
         TextButton(
-            onClick = {
-                val opened = openExternalUrl(context, launchUrl)
-                if (opened) {
-                    onUrlActionMessage("Opening sign-in URL")
-                } else {
-                    clipboardManager.setText(AnnotatedString(launchUrl))
-                    onUrlActionMessage("URL copied")
-                }
-            },
+            onClick = onOpenSignIn,
             modifier = if (focusCancel) Modifier else Modifier.focusRequester(focusRequester),
         ) {
             Text(

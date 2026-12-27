@@ -41,7 +41,9 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -68,13 +70,16 @@ class MainActivity : ComponentActivity() {
     private var nextExternalMousePointerCaptureRequestMs = 0L
     private var defaultRequestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
     private var phoneStreamOrientationLocked = false
-    private var spaceUiOrientationLocked = false
+    private var appLandscapeLocked = false
+    private var touchEditorOpen = false
+    private var presetFullscreen = false
     private var streamPanelExpanded = false
     private var streamPictureInPictureReady = false
     private var streamPictureInPictureAspectRatio = Rational(16, 9)
     private var systemWallpaperWindowVisible: Boolean? = null
     private var startupDataReady = false
     private var pendingExternalLaunchIntent: Intent? = null
+    private var handledGameShortcutIntent = false
     private var pendingLocalNetworkIntent: Intent? = null
     private val localNetworkPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -98,9 +103,22 @@ class MainActivity : ComponentActivity() {
             defaultLightNavigationBars = it.isAppearanceLightNavigationBars
         }
         defaultRequestedOrientation = requestedOrientation
+        addOnMultiWindowModeChangedListener {
+            applyPhoneStreamOrientationLock(phoneStreamOrientationLocked)
+        }
         volumeControlStream = AudioManager.STREAM_MUSIC
         val openNowApplication = application as OpenNowApplication
-        pendingExternalLaunchIntent = intent
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                openNowApplication.catalogConnectivity.observe(openNowApplication)
+            }
+        }
+        handledGameShortcutIntent = savedInstanceState?.getBoolean(STATE_GAME_SHORTCUT_HANDLED) == true
+        pendingExternalLaunchIntent = intent.takeUnless {
+            (savedInstanceState != null && it.bugReportReplyId() != null) ||
+                (GameHomeShortcut.isLaunchIntent(it) &&
+                    (handledGameShortcutIntent || it.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0))
+        }
         setContent {
             var ready by remember { mutableStateOf(false) }
             LaunchedEffect(openNowApplication) {
@@ -130,7 +148,7 @@ class MainActivity : ComponentActivity() {
             pendingExternalLaunchIntent?.let(::handleExternalLaunchIntent)
             pendingExternalLaunchIntent = null
             viewModel.screenState.collect { state ->
-                requestQueueNotificationPermissionIfNeeded(state)
+                requestNotificationPermissionIfNeeded(state)
                 queueStatusNotifier.update(state)
                 streamKeepAliveNotifier.update(state)
                 val streamActive = state.page == AppPage.Stream && state.streamStatus != "idle"
@@ -140,7 +158,7 @@ class MainActivity : ComponentActivity() {
                         inStream = state.page == AppPage.Stream,
                     ),
                 )
-                spaceUiOrientationLocked = state.settings.experimentalSpaceUi
+                appLandscapeLocked = state.settings.experimentalSpaceUi || state.settings.forceLandscape
                 applyPhoneStreamOrientationLock(
                     shouldLockPhoneStreamLandscape(state, resources.configuration.smallestScreenWidthDp),
                 )
@@ -177,6 +195,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        handledGameShortcutIntent = false
         if (startupDataReady) {
             handleExternalLaunchIntent(intent)
         } else {
@@ -184,7 +203,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_GAME_SHORTCUT_HANDLED, handledGameShortcutIntent)
+    }
+
     private fun handleExternalLaunchIntent(intent: Intent) {
+        intent.bugReportReplyId()?.let {
+            viewModel.openBugReportReply(it)
+            return
+        }
+        if (GameHomeShortcut.isLaunchIntent(intent)) {
+            handledGameShortcutIntent = true
+            GameHomeShortcut.fromIntent(intent, packageName)?.let(viewModel::launchFromGameHomeShortcut)
+            return
+        }
         if (isLocalTvPairUri(intent.data) && !hasAndroidLocalNetworkAccess()) {
             pendingLocalNetworkIntent = intent
             localNetworkPermissionLauncher.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
@@ -195,11 +228,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        if (startupDataReady) updateSpaceUiSystemBars(viewModel.screenState.value, newConfig)
+        if (startupDataReady) updateSpaceUiSystemBars(viewModel.screenState.value, newConfig, reapply = true)
     }
 
-    private fun updateSpaceUiSystemBars(state: OpenNowUiState, config: Configuration = resources.configuration) {
-        val enabled = state.settings.experimentalSpaceUi && state.hasCloudAccount && !shouldShowSetupFlow(state.settings)
+    private fun updateSpaceUiSystemBars(state: OpenNowUiState, config: Configuration = resources.configuration, reapply: Boolean = false) {
+        val enabled = state.settings.experimentalSpaceUi && state.hasCloudAccount
         if (spaceUiAppearanceActive != enabled) {
             spaceUiAppearanceActive = enabled
             WindowCompat.getInsetsController(window, window.decorView).let {
@@ -212,7 +245,7 @@ class MainActivity : ComponentActivity() {
             landscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE,
             page = state.page,
         )
-        if (spaceUiSystemBarsHidden == hidden) return
+        if (spaceUiSystemBarsHidden == hidden && !(hidden && reapply)) return
         spaceUiSystemBarsHidden = hidden
         applyStreamSystemBars(streamSystemUiActive)
     }
@@ -233,7 +266,7 @@ class MainActivity : ComponentActivity() {
         } else if (spaceUiSystemBarsHidden) {
             applyStreamSystemBars(active = false)
         }
-        if (phoneStreamOrientationLocked || spaceUiOrientationLocked) {
+        if (phoneStreamOrientationLocked || appLandscapeLocked || touchEditorOpen || presetFullscreen) {
             applyPhoneStreamOrientationLock(phoneStreamOrientationLocked)
         }
     }
@@ -251,7 +284,8 @@ class MainActivity : ComponentActivity() {
         if (streamSystemUiActive && event.isAndroidVolumeKey()) {
             return super.dispatchKeyEvent(event)
         }
-        if ((startupDataReady && viewModel.dispatchBoosteroidKey(event)) || NativeStreamInputRouter.dispatchKey(event)) {
+        // Offer shortcuts (including Hold Start) to the common menu before a provider consumes the key.
+        if (NativeStreamInputRouter.dispatchKey(event) || (startupDataReady && viewModel.dispatchPartnerKey(event))) {
             return true
         }
         val normalizedStreamUiKeyCode = NativeStreamInputRouter.normalizedStreamUiKeyCode(event)
@@ -300,7 +334,7 @@ class MainActivity : ComponentActivity() {
         // Backgrounding mid-tap gives us no UP or CANCEL, so without this the host keeps the mouse
         // button held down. PiP does not stop the activity, hence the separate call above.
         NativeStreamInputRouter.releaseInputForLifecycle("activity-stopped")
-        if (startupDataReady) viewModel.releaseBoosteroidInput()
+        if (startupDataReady) viewModel.releasePartnerInput()
     }
 
     private fun KeyEvent.isAndroidVolumeKey(): Boolean =
@@ -332,7 +366,7 @@ class MainActivity : ComponentActivity() {
                 requestExternalMousePointerCaptureIfNeeded(event)
             }
         }
-        return (startupDataReady && viewModel.dispatchBoosteroidMotion(event)) ||
+        return (startupDataReady && viewModel.dispatchPartnerMotion(event)) ||
             NativeStreamInputRouter.dispatchMotion(event) ||
             dispatchGamepadHatNavigation(event) ||
             super.dispatchGenericMotionEvent(event)
@@ -440,16 +474,19 @@ class MainActivity : ComponentActivity() {
             }
             if (NativeStreamInputRouter.shouldConsumeUiTransitionTouchBeforeViews(event)) return true
             if (decorView != null && NativeStreamInputRouter.dispatchExternalMouseTouch(event, decorView.width, decorView.height)) return true
-            if (decorView != null && NativeStreamInputRouter.shouldForwardTouchBeforeViews(event, decorView.width, decorView.height)) {
+            val forwardedBeforeViews = if (decorView != null && NativeStreamInputRouter.shouldForwardTouchBeforeViews(event, decorView.width, decorView.height)) {
                 if (event.actionMasked == MotionEvent.ACTION_DOWN) {
                     NativeInputDiagnostics.retainTouchRoute("activity.forward-before-views") {
                         "activity touch forwardBeforeViews size=${decorView.width}x${decorView.height}"
                     }
                 }
                 val forwarded = NativeStreamInputRouter.dispatchTouch(event, decorView.width, decorView.height)
-                if (NativeStreamInputRouter.shouldCaptureTouchBeforeViews(event, decorView.width, decorView.height) && forwarded) {
+                if (forwarded && NativeStreamInputRouter.shouldCaptureForwardedTouch(event)) {
                     return true
                 }
+                forwarded
+            } else {
+                null
             }
             val handled = super.dispatchTouchEvent(event)
             if (handled) {
@@ -460,6 +497,7 @@ class MainActivity : ComponentActivity() {
                 }
                 return true
             }
+            if (forwardedBeforeViews != null) return forwardedBeforeViews
             return if (decorView != null) {
                 if (event.actionMasked == MotionEvent.ACTION_DOWN) {
                     NativeInputDiagnostics.retainTouchRoute("activity.fallback") {
@@ -493,12 +531,16 @@ class MainActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         mascotActivity.updateFocused(hasFocus)
+        // Returning from Recents can restore focus without another onResume callback.
+        if (hasFocus && startupDataReady) {
+            viewModel.setAndroidPictureInPictureActive(isAndroidPictureInPictureActive())
+        }
         if (!hasFocus) {
             cancelPendingExternalMousePointerCapture()
             // Pixel desktop and other freeform environments can intercept a shortcut after its
             // DOWN event (for example Alt+Tab), so no matching UP reaches this window.
             NativeStreamInputRouter.releaseInputForLifecycle("window-focus-lost")
-            if (startupDataReady) viewModel.releaseBoosteroidInput()
+            if (startupDataReady) viewModel.releasePartnerInput()
         } else if (streamSystemUiActive) {
             applyStreamSystemUi(true, force = true)
             applyStreamDisplayRefreshRate(streamDisplayRefreshActive, streamDisplayRefreshFps, force = true)
@@ -645,8 +687,19 @@ class MainActivity : ComponentActivity() {
     private fun applyPhoneStreamOrientationLock(active: Boolean) {
         phoneStreamOrientationLocked = active
         val nextOrientation = openNowRequestedOrientation(defaultRequestedOrientation, active,
-            streamPanelExpanded, spaceUiOrientationLocked)
+            streamPanelExpanded, appLandscapeLocked, isInMultiWindowMode, touchEditorOpen || presetFullscreen)
         if (requestedOrientation != nextOrientation) requestedOrientation = nextOrientation
+    }
+
+    internal fun setPresetFullscreen(active: Boolean) {
+        presetFullscreen = active
+        applyPhoneStreamOrientationLock(phoneStreamOrientationLocked)
+    }
+
+    internal fun setTouchEditorOpen(open: Boolean) {
+        if (touchEditorOpen == open) return
+        touchEditorOpen = open
+        applyPhoneStreamOrientationLock(phoneStreamOrientationLocked)
     }
 
     internal fun setStreamPanelExpanded(expanded: Boolean) {
@@ -772,13 +825,15 @@ class MainActivity : ComponentActivity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == 4210 && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-            queueStatusNotifier.update(viewModel.state.value)
+            queueStatusNotifier.update(viewModel.screenState.value)
         }
     }
 
-    private fun requestQueueNotificationPermissionIfNeeded(state: OpenNowUiState) {
+    private fun requestNotificationPermissionIfNeeded(state: OpenNowUiState) {
         if (notificationPermissionRequested) return
-        if (!shouldShowQueueLaunchStatus(state)) return
+        if (!shouldShowQueueLaunchStatus(state) && !state.bugReportSubmission.submitted &&
+            state.bugReportThreads.reports.isEmpty()
+        ) return
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
         if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
         notificationPermissionRequested = true
@@ -869,6 +924,7 @@ class MainActivity : ComponentActivity() {
 
     private companion object {
         private const val MAIN_ACTIVITY_LOG_TAG = "OpenNOWMainActivity"
+        private const val STATE_GAME_SHORTCUT_HANDLED = "gameShortcutHandled"
         private const val STREAM_SYSTEM_UI_ENFORCE_INTERVAL_MS = 500L
         private const val STREAM_SYSTEM_UI_INPUT_REAPPLY_MS = 250L
         private const val POINTER_CAPTURE_RETRY_INTERVAL_MS = 1_000L

@@ -32,6 +32,8 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -71,8 +73,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 
 /**
  * Reporter-owned support inbox.
@@ -81,10 +81,11 @@ import kotlinx.coroutines.isActive
  * with the summary and actions. Keeping that ownership clear avoids the former three-level title
  * stack (Bug reports -> Your reports -> Your reports) on a phone-sized viewport.
  */
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun BugReportThreadsSettings(
     state: AndroidBugReportThreadsState,
+    onReplyOpened: (String) -> Unit,
     onRefresh: () -> Unit,
     onNewReport: () -> Unit,
     onComment: (reportId: String, comment: String, files: List<AndroidBugReportAttachment>, includeLogs: Boolean) -> Unit,
@@ -93,16 +94,15 @@ internal fun BugReportThreadsSettings(
 ) {
     var selectedReportId by rememberSaveable { mutableStateOf<String?>(null) }
     val selectedReport = state.reports.firstOrNull { it.id == selectedReportId }
+    LaunchedEffect(state.requestedReportId) {
+        val id = state.requestedReportId ?: return@LaunchedEffect
+        selectedReportId = id
+        onReplyOpened(id)
+    }
 
     BackHandler(enabled = selectedReport != null) { selectedReportId = null }
 
-    LaunchedEffect(Unit) {
-        onRefresh()
-        while (isActive) {
-            delay(60_000)
-            onRefresh()
-        }
-    }
+    ReportRefreshEffect(state.lastRefreshElapsedMs, enabled = true, onRefresh = onRefresh)
 
     if (selectedReport != null) {
         BugReportThreadDetail(
@@ -133,7 +133,8 @@ internal fun BugReportThreadsSettings(
         ) {
             Button(
                 onClick = onNewReport,
-                modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
+                shapes = ButtonDefaults.shapesFor(ButtonDefaults.MediumContainerHeight),
+                modifier = Modifier.weight(1f).defaultMinSize(minHeight = ButtonDefaults.MediumContainerHeight),
             ) {
                 Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(19.dp))
                 Text(
@@ -168,7 +169,8 @@ internal fun BugReportThreadsSettings(
         }
 
         when {
-            state.loading && state.reports.isEmpty() -> InboxLoadingCard()
+            state.reports.isEmpty() && state.error != null -> Unit
+            state.reports.isEmpty() && state.lastRefreshElapsedMs == null -> InboxLoadingCard()
             state.reports.isEmpty() -> InboxEmptyCard()
             else -> state.reports.forEach { report ->
                 key(report.id) {
@@ -205,7 +207,7 @@ private fun InboxErrorCard(message: String, onRetry: () -> Unit) {
 private fun InboxLoadingCard() {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(OpenNowRadius.lg),
+        shape = RoundedCornerShape(28.dp),
         color = SettingsPanelAlt,
     ) {
         Row(
@@ -213,7 +215,7 @@ private fun InboxLoadingCard() {
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+            ExpressiveLoading(32.dp)
             Text(
                 stringResource(R.string.bug_report_inbox_loading),
                 modifier = Modifier.padding(start = OpenNowSpacing.md),
@@ -227,7 +229,7 @@ private fun InboxLoadingCard() {
 private fun InboxEmptyCard() {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(OpenNowRadius.lg),
+        shape = RoundedCornerShape(28.dp),
         color = SettingsPanelAlt,
         border = BorderStroke(1.dp, SettingsTextMuted.copy(alpha = 0.18f)),
     ) {
@@ -236,14 +238,7 @@ private fun InboxEmptyCard() {
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.md),
         ) {
-            Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)) {
-                Icon(
-                    Icons.Rounded.BugReport,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(OpenNowSpacing.md).size(28.dp),
-                )
-            }
+            ExpressiveBadge(Icons.Rounded.BugReport)
             Text(
                 stringResource(R.string.bug_report_inbox_empty_title),
                 color = SettingsText,
@@ -270,9 +265,8 @@ private fun BugReportThreadListItem(
     val updatedLabel = remember(report.updatedAt) { formatBugReportTimestamp(report.updatedAt) }
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(OpenNowRadius.lg),
-        color = SettingsPanel,
-        border = BorderStroke(1.dp, SettingsTextMuted.copy(alpha = 0.16f)),
+        shape = RoundedCornerShape(28.dp),
+        color = SettingsPanelAlt,
         onClick = onClick,
     ) {
         Column(
@@ -288,7 +282,7 @@ private fun BugReportThreadListItem(
                     report.title,
                     modifier = Modifier.weight(1f),
                     color = SettingsText,
-                    style = MaterialTheme.typography.titleSmall,
+                    style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
@@ -340,6 +334,7 @@ private fun BugReportThreadDetail(
     var reply by rememberSaveable(report.id) { mutableStateOf("") }
     var attachments by remember(report.id) { mutableStateOf<List<AndroidBugReportAttachment>>(emptyList()) }
     var includeLogs by rememberSaveable(report.id) { mutableStateOf(false) }
+    var acceptedTerms by rememberSaveable(report.id) { mutableStateOf(false) }
     var waitingForReplyResult by rememberSaveable(report.id) { mutableStateOf(false) }
     var confirmingAction by rememberSaveable(report.id) { mutableStateOf<String?>(null) }
     val status = bugReportStatusPresentation(report.status)
@@ -351,6 +346,7 @@ private fun BugReportThreadDetail(
                 reply = ""
                 attachments = emptyList()
                 includeLogs = false
+                acceptedTerms = false
             }
             waitingForReplyResult = false
         }
@@ -413,7 +409,7 @@ private fun BugReportThreadDetail(
             TextButton(onClick = { confirmingAction = "delete" }, enabled = !posting && !changing) {
                 Text(stringResource(R.string.bug_report_inbox_delete))
             }
-            if (changing) CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+            if (changing) ExpressiveLoading(32.dp)
         }
         actionError?.let {
             Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
@@ -512,6 +508,8 @@ private fun BugReportThreadDetail(
                 attachments = attachments,
                 includeLogs = includeLogs,
                 onAttachmentsChange = { attachments = it },
+                acceptedTerms = acceptedTerms,
+                onTermsChange = { acceptedTerms = it },
                 onIncludeLogsChange = { includeLogs = it },
                 onReplyChange = { if (it.length <= 3_000) reply = it },
                 onSend = {
@@ -590,6 +588,8 @@ private fun ReplyComposer(
     attachments: List<AndroidBugReportAttachment>,
     includeLogs: Boolean,
     onAttachmentsChange: (List<AndroidBugReportAttachment>) -> Unit,
+    acceptedTerms: Boolean,
+    onTermsChange: (Boolean) -> Unit,
     onIncludeLogsChange: (Boolean) -> Unit,
     onSend: () -> Unit,
 ) {
@@ -687,6 +687,14 @@ private fun ReplyComposer(
                 Checkbox(checked = includeLogs, onCheckedChange = null, enabled = !busy)
                 Text(stringResource(R.string.bug_report_reply_include_logs), color = SettingsText, style = MaterialTheme.typography.bodyMedium)
             }
+            Row(
+                Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp)
+                    .toggleable(value = acceptedTerms, enabled = !busy, role = Role.Checkbox, onValueChange = onTermsChange),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Checkbox(checked = acceptedTerms, onCheckedChange = null, enabled = !busy)
+                Text(stringResource(R.string.bug_report_terms_consent), color = SettingsText, style = MaterialTheme.typography.bodyMedium)
+            }
             attachmentError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
             error?.let { message ->
                 Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
@@ -694,7 +702,7 @@ private fun ReplyComposer(
             Button(
                 onClick = onSend,
                 modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp),
-                enabled = !busy && (reply.isNotBlank() || attachments.isNotEmpty() || includeLogs),
+                enabled = !busy && acceptedTerms && (reply.isNotBlank() || attachments.isNotEmpty() || includeLogs),
             ) {
                 if (posting) {
                     CircularProgressIndicator(

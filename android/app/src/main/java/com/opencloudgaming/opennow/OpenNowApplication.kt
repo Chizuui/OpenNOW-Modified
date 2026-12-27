@@ -25,9 +25,12 @@ import kotlinx.coroutines.withContext
 class OpenNowApplication : Application(), SingletonImageLoader.Factory {
     private val startupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val startupDataReady = CompletableDeferred<Unit>()
+    private val diagnosticsReady = CompletableDeferred<Unit>()
     @Volatile private var artworkImageLoader: ImageLoader? = null
+    internal val catalogConnectivity = CatalogConnectivity()
     internal val httpClient by lazy(::defaultHttpClient)
     internal val serverInfoRepository by lazy { GfnServerInfoRepository(httpClient) }
+    internal val bugReportReplies by lazy { BugReportReplyNotifications(this) }
     internal val authStore by lazy { AuthStore(this) }
     internal val authRepository by lazy { GfnAuthRepository(this, authStore, httpClient) }
     internal val localTvConnector by lazy { LocalTvConnector() }
@@ -48,14 +51,20 @@ class OpenNowApplication : Application(), SingletonImageLoader.Factory {
         Thread.setDefaultUncaughtExceptionHandler(
             javaCrashDiagnostics.handler(androidCrashHandler, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE),
         )
-        runCatching { diagnosticHistoryStore.beginAppRun() }
-            .onFailure { error ->
-                Log.w(OPENNOW_DEBUG_LOG_TAG, "Could not rotate diagnostic history", error)
+        startupScope.launch {
+            try {
+                runCatching { diagnosticHistoryStore.beginAppRun() }
+                    .onFailure { error ->
+                        Log.w(OPENNOW_DEBUG_LOG_TAG, "Could not rotate diagnostic history", error)
+                    }
+                runCatching { streamDiagnosticCheckpointStore.beginAppRun() }
+                    .onFailure { error ->
+                        Log.w(OPENNOW_DEBUG_LOG_TAG, "Could not rotate stream checkpoint", error)
+                    }
+            } finally {
+                diagnosticsReady.complete(Unit)
             }
-        runCatching { streamDiagnosticCheckpointStore.beginAppRun() }
-            .onFailure { error ->
-                Log.w(OPENNOW_DEBUG_LOG_TAG, "Could not rotate stream checkpoint", error)
-            }
+        }
 
         startupScope.launch {
             runCatching {
@@ -64,6 +73,11 @@ class OpenNowApplication : Application(), SingletonImageLoader.Factory {
                     authStore.state.value
                 }
             }
+            runCatching {
+                AppMonetizationPreferences(this@OpenNowApplication).initializeSupportNotice {
+                    wasUpdatedInstall()
+                }
+            }.onFailure { Log.w(OPENNOW_DEBUG_LOG_TAG, "Cannot initialize support notice", it) }
             startupDataReady.complete(Unit)
             if (isTelevisionDevice()) {
                 delay(TV_BACKGROUND_SERVICE_START_DELAY_MS)
@@ -71,6 +85,7 @@ class OpenNowApplication : Application(), SingletonImageLoader.Factory {
             withContext(Dispatchers.Main) {
                 initializeBackgroundServices()
             }
+            bugReportReplies.checkForReplies(discoverExisting = true)
         }
     }
 
@@ -119,6 +134,8 @@ class OpenNowApplication : Application(), SingletonImageLoader.Factory {
     internal fun releaseCachedArtworkForStream() {
         artworkImageLoader?.memoryCache?.clear()
     }
+
+    internal suspend fun awaitDiagnosticsReady() = diagnosticsReady.await()
 
     internal suspend fun awaitStartupData() {
         startupDataReady.await()

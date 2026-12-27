@@ -1,5 +1,9 @@
 package com.opencloudgaming.opennow.ui.controls
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -12,15 +16,29 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import com.opencloudgaming.opennow.ui.theme.LocalReduceForegroundMotion
+import com.opencloudgaming.opennow.ui.theme.OpenNowMotion
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -33,7 +51,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -66,12 +84,12 @@ internal fun ControlSwitchRow(
     indentLevel: Int = 0,
     style: ControlRowStyle = controlRowStyle(),
 ) {
-    var descriptionExpanded by remember(label) { mutableStateOf(false) }
+    val showDescription = rememberShowControlDescription(label, description)
     val toggle = { if (enabled) onCheckedChange(!checked) }
     ControlRow(
         modifier = modifier,
         onClick = toggle,
-        onLongClick = if (description.isNullOrBlank()) null else ({ descriptionExpanded = !descriptionExpanded }),
+        onLongClick = showDescription,
         enabled = enabled,
         indentLevel = indentLevel,
         style = style,
@@ -79,26 +97,21 @@ internal fun ControlSwitchRow(
         ControlRowLabels(
             label = label,
             value = value,
-            expandedDescription = description?.takeIf { descriptionExpanded },
+            expandedDescription = null,
             enabled = enabled,
             style = style,
         )
-        if (!description.isNullOrBlank()) {
-            IconButton(
-                onClick = { descriptionExpanded = !descriptionExpanded },
-                modifier = Modifier.width(40.dp),
-            ) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_help),
-                    contentDescription = stringResource(
-                        if (descriptionExpanded) R.string.control_hide_description
-                        else R.string.control_show_description,
-                    ),
-                    tint = MaterialTheme.colorScheme.primary,
-                )
-            }
+        if (showDescription != null) {
+            ControlDescriptionButton(onClick = showDescription, modifier = Modifier.width(40.dp))
         }
-        Switch(checked = checked, enabled = enabled, onCheckedChange = onCheckedChange)
+        Switch(
+            checked = checked,
+            enabled = enabled,
+            onCheckedChange = onCheckedChange,
+            thumbContent = if (style.grouped && checked) {
+                { Icon(Icons.Rounded.Check, null, Modifier.size(16.dp)) }
+            } else null,
+        )
     }
 }
 
@@ -157,6 +170,7 @@ internal fun ControlActionRow(
         style = style,
     ) {
         ControlRowLabels(label, value, expandedDescription = null, enabled = enabled, style = style)
+        Spacer(Modifier.width(12.dp))
         Text(
             actionLabel,
             color = MaterialTheme.colorScheme.primary,
@@ -193,7 +207,7 @@ internal fun ControlSliderRow(
     sliderLayoutDirection: LayoutDirection = LocalLayoutDirection.current,
 ) {
     var local by remember(value) { mutableFloatStateOf(value) }
-    var descriptionExpanded by remember(label) { mutableStateOf(false) }
+    val showDescription = rememberShowControlDescription(label, description)
     val focusManager = LocalFocusManager.current
     var focused by remember { mutableStateOf(false) }
     val space = LocalSpaceUiPresentation.current
@@ -203,7 +217,7 @@ internal fun ControlSliderRow(
     val showFocus = style.showFocusRing && focused
     val bonanzaActive = LocalAbsoluteCinemaEverywhere.current
     val quantize = { raw: Float -> ((raw / step).roundToInt() * step).coerceIn(min, max) }
-    Box(modifier.fillMaxWidth()) {
+    Box(modifier.fillMaxWidth().groupedRow(style)) {
         Column(
             Modifier
                 .fillMaxWidth()
@@ -221,40 +235,32 @@ internal fun ControlSliderRow(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                    formatSliderValue(local, min, max, step, unit, valueFormatter),
-                    color = if (enabled) style.supportingColor else style.supportingColor.copy(alpha = DISABLED_ALPHA),
-                    // Tabular figures so the readout does not reflow while the thumb is dragged.
-                    style = MaterialTheme.typography.labelLarge.numeric(),
-                )
-                if (!description.isNullOrBlank()) {
-                    IconButton(
-                        onClick = { descriptionExpanded = !descriptionExpanded },
+                val readoutColor = when {
+                    !enabled -> style.supportingColor.copy(alpha = DISABLED_ALPHA)
+                    style.grouped -> MaterialTheme.colorScheme.primary
+                    else -> style.supportingColor
+                }
+                // Only count through valid whole steps. FPS and other discrete choices jump by their own step.
+                if (step == 1f && valueFormatter == null) {
+                    AnimatedCount(local.roundToInt(), readoutColor) { count ->
+                        if (unit == null) count.toString() else "$count $unit"
+                    }
+                } else {
+                    SliderReadout(local, formatSliderValue(local, min, max, step, unit, valueFormatter), readoutColor)
+                }
+                if (showDescription != null) {
+                    ControlDescriptionButton(
+                        onClick = showDescription,
                         modifier = Modifier.width(40.dp),
                         enabled = enabled,
-                    ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_help),
-                            contentDescription = stringResource(
-                                if (descriptionExpanded) R.string.control_hide_description
-                                else R.string.control_show_description,
-                            ),
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                    }
+                    )
                 }
             }
-            if (descriptionExpanded && !description.isNullOrBlank()) {
-                Text(
-                    description,
-                    color = style.supportingColor.copy(alpha = 0.86f),
-                    style = MaterialTheme.typography.bodySmall,
-                    maxLines = 4,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
             CompositionLocalProvider(LocalLayoutDirection provides sliderLayoutDirection) {
+                val slider = remember(min, max) { SliderState(local, trackRange = min..max) }
+                slider.value = local
                 Slider(
+                    state = slider,
                     enabled = enabled,
                     modifier = Modifier
                         .onFocusChanged { focused = style.focusable && it.isFocused }
@@ -265,13 +271,11 @@ internal fun ControlSliderRow(
                             }
                         },
                     interactionSource = hoverInteraction,
-                    value = local,
                     onValueChange = {
                         local = quantize(it)
                         onChangePreview?.invoke(local)
                     },
                     onValueChangeFinished = { onChange(local) },
-                    valueRange = min..max,
                 )
             }
             descriptionProvider?.invoke(local)?.let { description ->
@@ -290,5 +294,95 @@ internal fun ControlSliderRow(
             cornerRadius = 14.dp,
             cinemaEffectEnabled = bonanzaActive,
         )
+    }
+}
+
+/** Animate only the readout. The thumb, preview callbacks and persisted value follow the finger. */
+@Composable
+internal fun AnimatedCount(
+    target: Int,
+    color: Color,
+    style: TextStyle = MaterialTheme.typography.labelLarge.numeric(),
+    format: @Composable (Int) -> String,
+) {
+    if (LocalReduceForegroundMotion.current) {
+        Text(format(target), color = color, style = style)
+        return
+    }
+    // Preserve velocity when another input arrives before the last frame has settled.
+    val number by animateFloatAsState(
+        targetValue = target.toFloat(),
+        animationSpec = spring(dampingRatio = 1f, stiffness = 1800f, visibilityThreshold = 0.25f),
+        label = "Count",
+    )
+    val count = number.roundToInt()
+    SliderReadout(count.toFloat(), format(count), color, style)
+}
+
+/** Keys count from the units column so 99 → 100 does not shift the identity of every digit. */
+@Composable
+internal fun SliderReadout(
+    value: Float,
+    label: String,
+    color: Color = MaterialTheme.colorScheme.onSurface,
+    style: TextStyle = MaterialTheme.typography.labelLarge.numeric(),
+) {
+    val first = label.indexOfFirst(Char::isDigit)
+    val last = label.indexOfLast(Char::isDigit)
+    if (LocalReduceForegroundMotion.current || first < 0) {
+        Text(label, style = style, color = color)
+        return
+    }
+    val prefix = label.substring(0, first)
+    val suffix = label.substring(last + 1)
+    val digits = label.substring(first, last + 1)
+    Row(Modifier.clearAndSetSemantics { text = AnnotatedString(label) }, verticalAlignment = Alignment.CenterVertically) {
+        if (prefix.isNotEmpty()) Text(prefix, style = style, color = color)
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            Row {
+                digits.forEachIndexed { index, char ->
+                    key(digits.lastIndex - index) {
+                        if (char.isDigit()) RollingDigit(char, value, color, style.numeric())
+                        else Text(char.toString(), style = style, color = color)
+                    }
+                }
+            }
+        }
+        if (suffix.isNotEmpty()) Text(suffix, style = style, color = color)
+    }
+}
+
+@Composable
+private fun RollingDigit(digit: Char, value: Float, color: Color, style: TextStyle) {
+    val latest by rememberUpdatedState(digit)
+    val number by rememberUpdatedState(value)
+    val shift = remember { Animatable(0f) }
+    var settled by remember { mutableStateOf(digit) }
+    var turning by remember { mutableStateOf(false) }
+    var direction by remember { mutableFloatStateOf(1f) }
+    // Finish a single turn even if several new values arrive before the next frame.
+    LaunchedEffect(Unit) {
+        var previousValue = number
+        snapshotFlow { latest to number }.collect { (current, target) ->
+            if (current != settled) {
+                direction = if (target > previousValue) 1f else -1f
+                shift.snapTo(direction)
+                turning = true
+                shift.animateTo(0f, tween(OpenNowMotion.DurationFast))
+                settled = latest
+                turning = false
+            }
+            previousValue = number
+        }
+    }
+    val moving = turning && settled != digit
+    Box(Modifier.clipToBounds(), contentAlignment = Alignment.Center) {
+        if (moving) Text(settled.toString(), style = style, color = color,
+            modifier = Modifier.clearAndSetSemantics {}.graphicsLayer {
+                translationY = (shift.value - direction) * size.height
+            })
+        Text((if (moving) digit else settled).toString(), style = style, color = color, modifier = Modifier.graphicsLayer {
+            translationY = if (moving) shift.value * size.height else 0f
+        })
     }
 }

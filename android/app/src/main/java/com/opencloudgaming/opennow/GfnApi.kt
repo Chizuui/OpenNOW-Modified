@@ -119,7 +119,6 @@ internal const val GFN_APP_METADATA_QUERY_HASH = "cf8b620dfd03617017ba7c858cee65
 
 private data class CloudMatchClientIdentity(
     val platformName: String,
-    val persistGameSettings: Boolean,
     val streamer: String,
     val clientType: String,
     val clientVersion: String,
@@ -131,7 +130,6 @@ private data class CloudMatchClientIdentity(
 
 private val NVIDIA_BROWSER_CLOUD_MATCH_IDENTITY = CloudMatchClientIdentity(
     platformName = "browser",
-    persistGameSettings = false,
     streamer = "WEBRTC",
     clientType = "BROWSER",
     clientVersion = GFN_BROWSER_CLIENT_VERSION,
@@ -153,7 +151,6 @@ private val NVIDIA_DESKTOP_BROWSER_CLOUD_MATCH_IDENTITY = NVIDIA_BROWSER_CLOUD_M
 
 private val NVIDIA_NATIVE_CLOUD_MATCH_IDENTITY = CloudMatchClientIdentity(
     platformName = "windows",
-    persistGameSettings = true,
     streamer = "NVIDIA-CLASSIC",
     clientType = "NATIVE",
     clientVersion = GFN_CLIENT_VERSION,
@@ -171,7 +168,6 @@ private val NVIDIA_NATIVE_CLOUD_MATCH_IDENTITY = CloudMatchClientIdentity(
 // descriptor (monitorId/positionX/Y/dpi=100).
 private val NVIDIA_NATIVE_TOUCH_CLOUD_MATCH_IDENTITY = CloudMatchClientIdentity(
     platformName = "browser",
-    persistGameSettings = false,
     streamer = "NVIDIA-CLASSIC",
     clientType = "NATIVE",
     clientVersion = GFN_CLIENT_VERSION,
@@ -200,7 +196,6 @@ private val NVIDIA_NATIVE_ANDROID_CLOUD_MATCH_IDENTITY = NVIDIA_NATIVE_TOUCH_CLO
 // Default high-quality allocation for Android TVs other than an explicitly detected SHIELD.
 private val NVIDIA_NATIVE_TV_CLOUD_MATCH_IDENTITY = CloudMatchClientIdentity(
     platformName = "android",
-    persistGameSettings = false,
     streamer = "NVIDIA-CLASSIC",
     clientType = "NATIVE",
     clientVersion = GFN_CLIENT_VERSION,
@@ -212,7 +207,6 @@ private val NVIDIA_NATIVE_TV_CLOUD_MATCH_IDENTITY = CloudMatchClientIdentity(
 
 private val ALLIANCE_CLOUD_MATCH_IDENTITY = CloudMatchClientIdentity(
     platformName = "windows",
-    persistGameSettings = true,
     streamer = "NVIDIA-CLASSIC",
     clientType = "NATIVE",
     clientVersion = GFN_CLIENT_VERSION,
@@ -221,6 +215,9 @@ private val ALLIANCE_CLOUD_MATCH_IDENTITY = CloudMatchClientIdentity(
     userAgent = GFN_USER_AGENT,
     desktopMonitorDescriptor = true,
 )
+
+private fun isDigCloudMatchHost(host: String?): Boolean =
+    host == "dig.geforcenow.nvidiagrid.net" || host?.endsWith(".dig.geforcenow.nvidiagrid.net") == true
 
 // SDR desktop WebRTC, native NVST/HDR, and mobile touch have separate identities.
 // Generic follow-up requests keep their existing identity; only CREATE/RESUME carry
@@ -238,9 +235,13 @@ private fun cloudMatchClientIdentity(
 ): CloudMatchClientIdentity {
     // Website client mode uses NVIDIA_BROWSER_CLOUD_MATCH_IDENTITY (WebRTC platform="browser")
     val host = streamingBaseUrl?.toHttpUrlOrNull()?.host?.lowercase(Locale.US)
+    // DIG can return only RTSP endpoints for a native Windows identity even when
+    // GSStreamerType requests WebRTC. Keep CREATE and RESUME on the same browser profile.
+    val digWebRtc = isDigCloudMatchHost(host) && appLaunchMode != null &&
+        !preferNvstTransport && !preferNativeAndroidMode && (!preferNativeDesktopMode || preferDesktopWebRtcMode)
     val desktopWebRtc = preferDesktopWebRtcMode && !preferNvstTransport && !preferNativeAndroidMode && appLaunchMode != null &&
         appLaunchMode != GfnAppLaunchMode.TOUCH_FRIENDLY &&
-        (streamingBaseUrl.isNullOrBlank() || host?.let(::isNvidiaCloudMatchHost) == true)
+        (digWebRtc || streamingBaseUrl.isNullOrBlank() || host?.let(::isNvidiaCloudMatchHost) == true)
     // YES server 1.1054.0 only produces WebRTC offers when allocated with the browser identity
     // (WEBRTC / BROWSER / platformName="browser"); both WINDOWS and ANDROID native identities
     // suppress WebRTC offers on YES.
@@ -248,7 +249,7 @@ private fun cloudMatchClientIdentity(
         return NVIDIA_BROWSER_CLOUD_MATCH_IDENTITY
     }
     // Native touch over NVST needs the native identity even when website mode is saved.
-    if (preferBrowserMode && !(preferNvstTransport && appLaunchMode == GfnAppLaunchMode.TOUCH_FRIENDLY)) {
+    if (digWebRtc || preferBrowserMode && !(preferNvstTransport && appLaunchMode == GfnAppLaunchMode.TOUCH_FRIENDLY)) {
         return if (desktopWebRtc) NVIDIA_DESKTOP_BROWSER_CLOUD_MATCH_IDENTITY else NVIDIA_BROWSER_CLOUD_MATCH_IDENTITY
     }
     // For touch-friendly launches, use NVIDIA_NATIVE_TOUCH_CLOUD_MATCH_IDENTITY (or browser mode)
@@ -276,6 +277,12 @@ private fun cloudMatchClientIdentity(
     val parsedHost = host ?: return ALLIANCE_CLOUD_MATCH_IDENTITY
     if (!isNvidiaCloudMatchHost(parsedHost)) return ALLIANCE_CLOUD_MATCH_IDENTITY
     return requestedNativeIdentity ?: NVIDIA_BROWSER_CLOUD_MATCH_IDENTITY
+}
+
+private fun JsonObjectBuilder.putGameGraphicsSettings() {
+    put("useOps", true)
+    // Request persistence on create and resume. The provider decides eligibility.
+    put("enablePersistingInGameSettings", true)
 }
 
 private fun cloudMatchPlatformName(identity: CloudMatchClientIdentity, appLaunchMode: Int): String =
@@ -527,7 +534,12 @@ private fun monitorSettings(
         put("hdr10PlusGamingData", JsonNull)
         put("dpi", if (useDesktopDescriptor) 100 else 0)
     }
-private fun requestedStreamingFeatures(settings: StreamSettings, profile: StreamRequestProfile): JsonObject =
+
+private fun requestedStreamingFeatures(
+    settings: StreamSettings,
+    profile: StreamRequestProfile,
+    dlssOverrides: JsonObject? = null,
+): JsonObject =
     buildJsonObject {
         put("reflex", settings.fps >= 120)
         put("bitDepth", profile.bitDepth)
@@ -550,6 +562,7 @@ private fun requestedStreamingFeatures(settings: StreamSettings, profile: Stream
         put("hudStreamingMode", 0)
         put("sdrColorSpace", 2)
         put("hdrColorSpace", if (profile.hdrEnabled) 4 else 0)
+        dlssOverrides?.let { put("dlssOverrides", it) }
         if (settings.experimentalNvst) {
             put("codec", when (settings.codec) {
                 VideoCodec.H264 -> 1
@@ -748,11 +761,10 @@ internal fun buildMinimalClaimRequestBody(
             put("parentSessionId", JsonNull)
             put("appId", appId.toIntOrNull() ?: 0)
             put("appLaunchMode", appLaunchMode)
-            put("useOps", true)
+            putGameGraphicsSettings()
             put("clientDisplayHdrCapabilities", if (profile?.hdrEnabled == true) hdrCapabilitiesJson() else JsonNull)
             put("accountLinked", true)
             put("partnerCustomData", "")
-            put("enablePersistingInGameSettings", identity.persistGameSettings)
             put("userAge", 26)
             if (settings != null && profile != null) {
                 put("requestedStreamingFeatures", requestedStreamingFeatures(settings, profile))
@@ -955,21 +967,31 @@ private suspend fun OkHttpClient.awaitTextResponse(request: Request): HttpTextRe
         }
     }
 
+private fun isCloudFrontRejection(statusCode: Int, body: String): Boolean =
+    statusCode == 403 && (body.contains("Generated by cloudfront", ignoreCase = true) ||
+        body.contains("The request could not be satisfied", ignoreCase = true))
+
 internal fun gfnGraphQlAppsFallbackUrl(
     primaryUrl: HttpUrl,
     statusCode: Int,
     responseBody: String,
 ): HttpUrl? {
-    if (primaryUrl.host != "games.geforce.com" || statusCode != 403) return null
-    val cloudFrontRejection = responseBody.contains("Generated by cloudfront", ignoreCase = true) ||
-        responseBody.contains("The request could not be satisfied", ignoreCase = true)
-    if (!cloudFrontRejection) return null
+    if (primaryUrl.host != "games.geforce.com" || !isCloudFrontRejection(statusCode, responseBody)) return null
     return primaryUrl.newBuilder()
         .host(GFN_APPS_GRAPHQL_URL.toHttpUrl().host)
         .build()
 }
 
 internal class GfnGraphQlUnauthorizedException : IOException("GeForce NOW GraphQL returned HTTP 401")
+
+internal class GfnGraphQlBlockedException : IOException("GeForce NOW blocked the request (HTTP 403).")
+
+// Classify the final response only, after the alternate endpoint has had a chance to succeed.
+internal fun parseGfnGraphQlResponse(code: Int, text: String, label: String): JsonObject {
+    if (isCloudFrontRejection(code, text)) throw GfnGraphQlBlockedException()
+    check(code in 200..299) { "$label failed ($code): ${text.take(400)}" }
+    return OpenNowJson.parseToJsonElement(text).jsonObject
+}
 
 private suspend fun OkHttpClient.awaitGfnGraphQlText(request: Request): Pair<Int, String> {
     val primary = awaitText(request)
@@ -1079,10 +1101,12 @@ internal fun cloudMatchHeaders(
         isAndroidTv = isAndroidTv,
         useDesktopNativeTvIdentity = useDesktopNativeTvIdentity,
     )
+    val mobileBrowser = identity == NVIDIA_BROWSER_CLOUD_MATCH_IDENTITY &&
+        (preferBrowserMode || appLaunchMode == GfnAppLaunchMode.TOUCH_FRIENDLY ||
+            isDigCloudMatchHost(streamingBaseUrl?.toHttpUrlOrNull()?.host))
     val userAgent = when {
         identity == NVIDIA_DESKTOP_BROWSER_CLOUD_MATCH_IDENTITY -> identity.userAgent
-        (preferBrowserMode || appLaunchMode == GfnAppLaunchMode.TOUCH_FRIENDLY) &&
-            identity == NVIDIA_BROWSER_CLOUD_MATCH_IDENTITY -> identity.userAgent
+        mobileBrowser -> identity.userAgent
         identity == NVIDIA_NATIVE_CLOUD_MATCH_IDENTITY -> identity.userAgent
         isAndroidTv -> GFN_ANDROID_TV_USER_AGENT
         appLaunchMode == GfnAppLaunchMode.TOUCH_FRIENDLY -> GFN_ANDROID_TOUCH_USER_AGENT
@@ -1090,8 +1114,7 @@ internal fun cloudMatchHeaders(
     }
     val deviceType = when {
         identity == NVIDIA_DESKTOP_BROWSER_CLOUD_MATCH_IDENTITY -> identity.deviceType
-        (preferBrowserMode || appLaunchMode == GfnAppLaunchMode.TOUCH_FRIENDLY) &&
-            identity == NVIDIA_BROWSER_CLOUD_MATCH_IDENTITY -> identity.deviceType
+        mobileBrowser -> identity.deviceType
         isAndroidTv -> "DESKTOP"
         appLaunchMode == GfnAppLaunchMode.TOUCH_FRIENDLY -> "TABLET"
         else -> identity.deviceType
@@ -2628,8 +2651,7 @@ class GfnCatalogRepository(
             .get()
             .build()
         val (code, text) = http.awaitGfnGraphQlText(request)
-        check(code in 200..299) { "Games GraphQL failed ($code): ${text.take(400)}" }
-        return OpenNowJson.parseToJsonElement(text).jsonObject
+        return parseGfnGraphQlResponse(code, text, "Games GraphQL")
     }
 
     private suspend fun fetchAppMetaData(token: String, appIds: List<String>, vpcId: String): List<JsonObject> {
@@ -2831,8 +2853,7 @@ class GfnCatalogRepository(
             .post(body)
             .build()
         val (code, text) = http.awaitGfnGraphQlText(request)
-        check(code in 200..299) { "GFN GraphQL failed ($code): ${text.take(400)}" }
-        return OpenNowJson.parseToJsonElement(text).jsonObject
+        return parseGfnGraphQlResponse(code, text, "GFN GraphQL")
     }
 
     private suspend fun postGraphQlWithAppStoreFallback(
@@ -2998,6 +3019,7 @@ class GfnSubscriptionRepository(
             isUnlimited = data.string("subType") == "UNLIMITED",
             storageAddon = storageAddon,
             entitledResolutions = resolutions,
+            dlssOverrideEntitlements = DlssOverrideEntitlements.fromSubscription(data),
         )
     }
 
@@ -3163,8 +3185,7 @@ class GfnAccountConnectorRepository(
             .post(body)
             .build()
         val (code, text) = http.awaitGfnGraphQlText(request)
-        check(code in 200..299) { "Account connectors failed ($code): ${text.take(400)}" }
-        return OpenNowJson.parseToJsonElement(text).jsonObject
+        return parseGfnGraphQlResponse(code, text, "Account connectors")
     }
 
     private fun accountLinkingHeaders(accessToken: String): Headers =
@@ -3267,22 +3288,8 @@ class PrintedWasteRepository(
     suspend fun pingRegions(regions: List<StreamRegion>): List<PingResult> = coroutineScope {
         regions.map { region ->
             async(Dispatchers.IO) {
-                val url = region.url.toHttpUrlOrNull()
-                    ?: return@async PingResult(region.url, error = "Invalid URL")
-                val hostname = url.host
-                val port = if (url.isHttps) 443 else 80
-                val validPings = mutableListOf<Long>()
-
-                // The selector waits for the slowest region, so multi-second probes make
-                // one unreachable edge look like a frozen queue screen. A short warm-up
-                // plus two samples is enough to rank playable streaming regions while
-                // bounding the entire parallel pass to roughly two seconds.
-                tcpPing(hostname, port, timeoutMs = 750)
-                repeat(2) { index ->
-                    if (index > 0) delay(50)
-                    tcpPing(hostname, port, timeoutMs = 750)?.let(validPings::add)
-                }
-
+                // Keep the queue selector's short warm-up and two-sample average.
+                val validPings = regionPingSamples(region.url, count = 2, warmUp = true)
                 if (validPings.isEmpty()) {
                     PingResult(region.url, error = "All ping tests failed")
                 } else {
@@ -3291,15 +3298,6 @@ class PrintedWasteRepository(
             }
         }.map { it.await() }
     }
-
-    private fun tcpPing(hostname: String, port: Int, timeoutMs: Int): Long? =
-        runCatching {
-            Socket().use { socket ->
-                val start = System.nanoTime()
-                socket.connect(InetSocketAddress(hostname, port), timeoutMs)
-                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
-            }
-        }.getOrNull()
 }
 
 data class GfnSessionDiagnosticResponse(
@@ -3333,6 +3331,7 @@ class GfnSessionRepository(
         // Decided here and never again: the host provisions its virtual input devices from this,
         // so a session created without it cannot be given a touchscreen later.
         appLaunchMode: Int = GfnAppLaunchMode.GAMEPAD_FRIENDLY,
+        dlssOverrides: JsonObject? = null,
     ): SessionInfo {
         require(appId.all(Char::isDigit)) { "Invalid launch appId '$appId'." }
         val clientId = UUID.randomUUID().toString()
@@ -3347,6 +3346,7 @@ class GfnSessionRepository(
             physicalDisplayResolution = physicalDisplayResolutionProvider(),
             streamingBaseUrl = base,
             appLaunchMode = appLaunchMode,
+            dlssOverrides = dlssOverrides,
         )
         val url = cloudMatchSessionRequestUrl(base, settings)
         val host = Uri.parse(base).host.orEmpty()
@@ -3400,7 +3400,12 @@ class GfnSessionRepository(
             .build()
         val (code, text) = requestHttp.awaitText(request)
         recordDiagnosticResponse(diagnosticOperation, request, code, text)
+        if (code == 401) throw GfnQueueUnauthorizedException()
         val payload = OpenNowJson.parseToJsonElement(text).jsonObject
+        // Keep provider errors typed, but never accept a ready payload from an HTTP failure.
+        if (code !in 200..299 && payload.obj("requestStatus")?.int("statusCode") == 1) {
+            error("Cloud session poll failed (HTTP $code).")
+        }
         val realServer = streamingServerIp(payload)
         if (isZoneHostname(host) && realServer != null && !isZoneHostname(realServer) && READY_SESSION_STATUSES.contains(payload.obj("session")?.int("status"))) {
             val directBase = "https://$realServer"
@@ -3691,6 +3696,7 @@ class GfnSessionRepository(
         physicalDisplayResolution: Pair<Int, Int>?,
         streamingBaseUrl: String?,
         appLaunchMode: Int,
+        dlssOverrides: JsonObject?,
     ): JsonObject {
         val identity = cloudMatchClientIdentity(
             streamingBaseUrl = streamingBaseUrl,
@@ -3722,7 +3728,7 @@ class GfnSessionRepository(
                 putJsonArray("clientRequestMonitorSettings") {
                     add(monitorSettings(profile, settings.fps, identity, streamingBaseUrl))
                 }
-                put("useOps", true)
+                putGameGraphicsSettings()
                 put("audioMode", 2)
                 put("metaData", streamSessionMetadata(settings, profile, physicalDisplayResolution, streamingBaseUrl))
                 put("sdrHdrMode", if (profile.hdrEnabled) 1 else 0)
@@ -3733,9 +3739,8 @@ class GfnSessionRepository(
                 put("appLaunchMode", appLaunchMode)
                 put("partnerCustomData", "")
                 put("accountLinked", accountLinked)
-                put("enablePersistingInGameSettings", identity.persistGameSettings)
                 put("userAge", 26)
-                put("requestedStreamingFeatures", requestedStreamingFeatures(settings, profile))
+                put("requestedStreamingFeatures", requestedStreamingFeatures(settings, profile, dlssOverrides))
             }
         }
     }
@@ -3932,13 +3937,7 @@ class GfnSessionRepository(
                 if (urls.isEmpty()) null else IceServer(urls, obj.string("username"), obj.string("credential"))
             }
             .orEmpty()
-        return servers.ifEmpty {
-            listOf(
-                IceServer(listOf("stun:s1.stun.gamestream.nvidia.com:19308")),
-                IceServer(listOf("stun:stun.l.google.com:19302")),
-                IceServer(listOf("stun:stun1.l.google.com:19302")),
-            )
-        }
+        return servers.ifEmpty { GFN_STUN_SERVERS.map { IceServer(listOf("stun:$it")) } }
     }
 
     private fun streamingServerIp(payload: JsonObject): String? =

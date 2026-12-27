@@ -1,5 +1,17 @@
 package com.opencloudgaming.opennow
 
+import android.app.Activity
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.net.Uri
+import androidx.activity.compose.LocalActivityResultRegistryOwner
+import androidx.activity.result.ActivityResultRegistry
+import androidx.activity.result.ActivityResultRegistryOwner
+import androidx.activity.result.contract.ActivityResultContract
+import androidx.core.app.ActivityOptionsCompat
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
@@ -8,6 +20,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.*
@@ -15,12 +28,192 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
+import java.io.File
 
 class TouchButtonCustomizationInstrumentedTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun importedIconIsSavedWithTheButtonAndTravelsWithTheLayout() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val file = File.createTempFile("touch-icon", ".png", context.cacheDir)
+        val original = Bitmap.createBitmap(512, 256, Bitmap.Config.ARGB_8888)
+        original.eraseColor(Color.RED)
+        Canvas(original).drawRect(256f, 0f, 512f, 256f, Paint().apply { color = Color.BLUE })
+        file.outputStream().use { original.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        original.recycle()
+        val owner = object : ActivityResultRegistryOwner {
+            override val activityResultRegistry = object : ActivityResultRegistry() {
+                override fun <I, O> onLaunch(
+                    requestCode: Int,
+                    contract: ActivityResultContract<I, O>,
+                    input: I,
+                    options: ActivityOptionsCompat?,
+                ) {
+                    val request = contract.createIntent(context, input)
+                    assertEquals(Intent.ACTION_OPEN_DOCUMENT, request.action)
+                    assertEquals("image/*", request.type)
+                    assertTrue(request.flags and Intent.FLAG_ACTIVITY_NO_USER_ACTION != 0)
+                    dispatchResult(requestCode, Activity.RESULT_OK, Intent().setData(Uri.fromFile(file)))
+                }
+            }
+        }
+        var touch by mutableStateOf(AndroidTouchSettings())
+        compose.setContent {
+            CompositionLocalProvider(LocalActivityResultRegistryOwner provides owner) {
+                MaterialTheme { TouchButtonAppearanceEditor(touch) { touch = it } }
+            }
+        }
+        try {
+            compose.onNodeWithText("Customize buttons").performClick()
+            compose.onNodeWithText("RT").performScrollTo().performClick()
+            compose.onNodeWithText("Import icon").performScrollTo().performClick()
+            compose.waitUntil(5_000) { compose.onAllNodesWithText("Apply crop").fetchSemanticsNodes().size == 1 }
+            compose.onNodeWithText("Zoom 50%").assertExists()
+            compose.onNodeWithContentDescription("Zoom").performSemanticsAction(SemanticsActions.SetProgress) { it(1f) }
+            compose.onNodeWithText("Zoom 200%").assertExists()
+            compose.onNodeWithContentDescription("Icon crop preview").performTouchInput {
+                swipe(Offset(width * 0.9f, center.y), Offset(width * 0.1f, center.y), 400)
+            }
+            compose.onNodeWithText("Apply crop").performClick()
+            compose.waitUntil(5_000) { compose.onAllNodesWithText("Replace icon").fetchSemanticsNodes().size == 1 }
+            compose.onNodeWithContentDescription("Outline opacity · 100%").performScrollTo()
+                .performSemanticsAction(SemanticsActions.SetProgress) { it(0.4f) }
+            compose.onNodeWithText("Save").performClick()
+            assertTrue(file.delete())
+            compose.runOnIdle {
+                val layout = newTouchPreset("Custom", touch)
+                val imported = importTouchPreset(exportTouchPreset(layout))!!
+                val backup = decodeSettingsBackup(encodeSettingsBackup(AppSettings(androidTouch = imported.controls)).inputStream())
+                val saved = backup.androidTouch.buttonAppearances.getValue("RT")
+                assertEquals(0.4f, saved.outlineOpacity, 0.001f)
+                assertFalse(saved.fullSizeIcon)
+                val icon = saved.customIcon!!
+                val decoded = decodeTouchButtonImage(icon)!!
+                try {
+                    assertEquals(384, decoded.width)
+                    assertEquals(decoded.width, decoded.height)
+                    assertEquals(Color.BLUE, decoded.getPixel(8, 64))
+                    assertEquals(Color.BLUE, decoded.getPixel(120, 64))
+                } finally {
+                    decoded.recycle()
+                }
+            }
+            compose.onNodeWithText("RT").performScrollTo().performClick()
+            compose.onNodeWithText("Crop icon").performScrollTo().performClick()
+            compose.onNodeWithText("Apply crop").assertIsDisplayed()
+            compose.onNodeWithContentDescription("Icon crop preview").performTouchInput {
+                down(0, center - Offset(width * 0.1f, 0f))
+                down(1, center + Offset(width * 0.1f, 0f))
+                updatePointerTo(0, center - Offset(width * 0.3f, 0f))
+                updatePointerTo(1, center + Offset(width * 0.3f, 0f))
+                move()
+                up(0)
+                up(1)
+            }
+            compose.onNodeWithText("Zoom 100%").assertDoesNotExist()
+            compose.onNodeWithText("Reset").performScrollTo().performClick()
+            compose.onNodeWithText("Zoom 100%").assertExists()
+            androidx.test.espresso.Espresso.pressBack()
+            compose.onNodeWithText("Apply crop").assertDoesNotExist()
+            compose.onNodeWithText("Use text").performScrollTo().performClick()
+            compose.onNodeWithText("Save").performClick()
+            compose.runOnIdle { assertEquals(TouchButtonAppearance(outlineOpacity = 0.4f), touch.buttonAppearances["RT"]) }
+            compose.onNodeWithText("RT").performScrollTo().performClick()
+            compose.onNodeWithText("Reset this button").performScrollTo().performClick()
+            compose.onNodeWithText("Save").performClick()
+            compose.runOnIdle { assertFalse(touch.buttonAppearances.containsKey("RT")) }
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test fun zoomingOutAddsTransparentPaddingInsteadOfCuttingOffArtwork() {
+        val source = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+        source.eraseColor(Color.RED)
+        val icon = encodeTouchButtonImage(source, IconCrop(64, 64).transform(0.5f))!!
+        source.recycle()
+        val decoded = decodeTouchButtonImage(icon)!!
+        assertEquals(0, Color.alpha(decoded.getPixel(16, 64)))
+        assertEquals(Color.RED, decoded.getPixel(decoded.width / 3, decoded.height / 2))
+        decoded.recycle()
+    }
+
+    @Test fun svgImportScalesFixedSizeArtworkAndKeepsTransparency() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val file = File.createTempFile("touch-icon", ".svg", context.cacheDir)
+        try {
+            file.writeText("""<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">
+                <circle cx="12" cy="12" r="8" fill="#ff0000"/></svg>""")
+            val source = loadTouchButtonImage(context.contentResolver, Uri.fromFile(file))!!
+            val icon = encodeTouchButtonImage(source, IconCrop(source.width, source.height))!!
+            source.recycle()
+            val decoded = decodeTouchButtonImage(icon)!!
+            assertEquals(384, decoded.width)
+            assertEquals(Color.RED, decoded.getPixel(192, 192))
+            assertEquals(0, Color.alpha(decoded.getPixel(0, 0)))
+            decoded.recycle()
+            file.writeText("""<!DOCTYPE svg><svg xmlns="http://www.w3.org/2000/svg"/>""")
+            assertTrue(loadTouchButtonImage(context.contentResolver, Uri.fromFile(file)) == null)
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test fun detailedIconKeepsTransparencyAndFitsPresetBudget() {
+        val source = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888)
+        val random = kotlin.random.Random(123)
+        for (y in 0 until 128) for (x in 0 until 128) {
+            source.setPixel(x, y, Color.rgb(random.nextInt(256), random.nextInt(256), random.nextInt(256)))
+        }
+        source.setPixels(IntArray(32 * 32), 0, 32, 0, 0, 32, 32)
+        val icon = encodeTouchButtonImage(source, IconCrop(128, 128))!!
+        source.recycle()
+        assertTrue(icon.length <= MAX_ENCODED_ICON_LENGTH)
+        val decoded = decodeTouchButtonImage(icon)!!
+        assertTrue(decoded.width >= 128)
+        assertEquals(0, Color.alpha(decoded.getPixel(0, 0)))
+        assertEquals(255, Color.alpha(decoded.getPixel(decoded.width / 2, decoded.height / 2)))
+        decoded.recycle()
+    }
+
+    @Test fun importedIconMatchesGlyphSizeUnlessFullSizeIsSelected() {
+        val source = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+        source.eraseColor(Color.RED)
+        val icon = encodeTouchButtonImage(source, IconCrop(64, 64))!!
+        source.recycle()
+        var appearance by mutableStateOf(
+            TouchButtonAppearance(customIcon = icon, sizeScale = 1.55f, shape = TouchButtonShape.Circle)
+        )
+        compose.setContent {
+            CompositionLocalProvider(LocalTouchButtonAppearances provides mapOf("A" to appearance)) {
+                TouchCapFace("A", false, 72.dp, Modifier.testTag("face"))
+            }
+        }
+        fun capture() = compose.onNodeWithTag("face").captureToImage().asAndroidBitmap()
+        var face = capture()
+        fun isRed(x: Int, y: Int): Boolean {
+            val pixel = face.getPixel(x, y)
+            return Color.red(pixel) - Color.green(pixel) > 100
+        }
+        val redWidth = (0 until face.width).count { isRed(it, face.height / 2) }
+        // The same 20sp cap and 1.5 multiplier used by the built-in glyphs.
+        assertEquals(30f / (72f * 1.55f), redWidth.toFloat() / face.width, 0.02f)
+        val outlined = face
+        compose.runOnIdle { appearance = appearance.copy(outlineOpacity = 0f) }
+        face = capture()
+        assertTrue(isRed(face.width / 2, face.height / 2))
+        assertTrue((0 until face.width / 8).any {
+            face.getPixel(it, face.height / 2) != outlined.getPixel(it, face.height / 2)
+        })
+        compose.runOnIdle { appearance = appearance.copy(fullSizeIcon = true) }
+        face = capture()
+        assertTrue(isRed(2, face.height / 2))
+        assertFalse(isRed(face.width / 10, face.height / 10))
+    }
 
     @Test fun editorSavesOneButtonAndCancelDiscardsTheDraft() {
         var touch by mutableStateOf(AndroidTouchSettings())
@@ -52,9 +245,12 @@ class TouchButtonCustomizationInstrumentedTest {
         compose.onNodeWithContentDescription("Button size").performScrollTo()
             .performSemanticsAction(SemanticsActions.SetProgress) { it(1.5f) }
         compose.onNodeWithText("Button size: 150%").assertExists()
+        compose.onNodeWithContentDescription("Button opacity · 100%").performScrollTo()
+            .performSemanticsAction(SemanticsActions.SetProgress) { it(0.25f) }
         compose.onNodeWithText("Save").performClick()
         compose.runOnIdle {
             assertEquals(1.5f, touch.buttonAppearances.getValue("A").sizeScale, 0f)
+            assertEquals(0.25f, touch.buttonAppearances.getValue("A").opacity, 0.001f)
             assertFalse(touch.buttonAppearances.containsKey("B"))
         }
         compose.onNodeWithText("A").performClick()
@@ -110,10 +306,16 @@ class TouchButtonCustomizationInstrumentedTest {
         compose.setContent { MaterialTheme { TouchButtonAppearanceEditor(touch) { touch = it } } }
         compose.onNodeWithText("Customize buttons").performClick()
         compose.onNodeWithText("E").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("Aiming on button drag").performScrollTo()
+            .assertIsOff().performClick().assertIsOn()
         compose.onNodeWithContentDescription("Button size").performScrollTo()
             .performSemanticsAction(SemanticsActions.SetProgress) { it(0.5f) }
         compose.onNodeWithText("Save").performClick()
-        compose.runOnIdle { assertEquals(0.5f, touch.buttonAppearances.getValue(button.appearanceKey()).sizeScale, 0f) }
+        compose.runOnIdle {
+            val appearance = touch.buttonAppearances.getValue(button.appearanceKey())
+            assertEquals(0.5f, appearance.sizeScale, 0f)
+            assertEquals(true, appearance.aimOnDrag)
+        }
         compose.onNodeWithText("E").performScrollTo().performClick()
         compose.onNodeWithText("Remove button").performScrollTo().performClick()
         compose.runOnIdle {
@@ -135,7 +337,7 @@ class TouchButtonCustomizationInstrumentedTest {
                         Box(Modifier.size(100.dp * scale).testTag("stick")) { Text("WASD") }
                     }
                 }
-                if (editing) TouchStickSizeDialog(scale, { scale = it },
+                if (editing) TouchStickSizeDialog(scale, { value, _ -> scale = value },
                     onRemove = { visible = false; editing = false }, onDismiss = { editing = false })
             }
         }

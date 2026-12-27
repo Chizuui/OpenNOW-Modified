@@ -37,17 +37,20 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AlertDialogDefaults
+import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
@@ -87,7 +90,6 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.platform.LocalDensity
@@ -141,6 +143,7 @@ internal fun SortPicker(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(if (compact) TopBarCompactControlHeight else 40.dp)
+                .glassEdge(controlShape)
                 .onFocusChanged { focused = it.isFocused || it.hasFocus },
             shape = controlShape,
             border = null,
@@ -191,7 +194,9 @@ internal fun SelectedFilterChips(options: List<CatalogFilterOption>, selectedIds
             AssistChip(
                 onClick = { onToggle(option.id) },
                 label = { Text(option.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                border = BorderStroke(2.dp, Color.White.copy(alpha = 0.92f)),
+                modifier = Modifier.glassSurface(RoundedCornerShape(50)),
+                shape = if (glassEnabled) RoundedCornerShape(50) else AssistChipDefaults.shape,
+                border = if (glassEnabled) null else BorderStroke(2.dp, Color.White.copy(alpha = 0.92f)),
             )
         }
         if (selectedOptions.size > 4) {
@@ -262,6 +267,7 @@ internal fun FilterMenu(
             onClick = { expanded = true },
             modifier = Modifier
                 .height(if (compact) TopBarCompactControlHeight else 36.dp)
+                .glassEdge(filterControlShape)
                 .onFocusChanged { focused = it.isFocused || it.hasFocus },
             shape = filterControlShape,
             border = null,
@@ -279,7 +285,10 @@ internal fun FilterMenu(
             cinemaEffectEnabled = LocalAbsoluteCinemaEverywhere.current,
         )
         if (expanded) {
+            val dialogShape = RoundedCornerShape(28.dp)
             AlertDialog(
+                modifier = Modifier.glassSurface(dialogShape),
+                containerColor = if (glassEnabled) Color(0x9920272e) else AlertDialogDefaults.containerColor,
                 onDismissRequest = { expanded = false },
                 title = {
                     Text(
@@ -291,7 +300,7 @@ internal fun FilterMenu(
                 },
                 text = {
                     LazyColumn(
-                        modifier = Modifier.fillMaxHeight(0.6f),
+                        modifier = if (glassEnabled) Modifier else Modifier.fillMaxHeight(0.6f),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         items(options) { option ->
@@ -359,9 +368,11 @@ internal fun CatalogSortFilterMenu(
         stringResource(R.string.catalog_sort_filter_active, selectedFilterIds.size)
     }
     var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(if (glassEnabled) 20.dp else 14.dp)
     Box(modifier) {
         Surface(
-            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.glassEdge(shape),
+            shape = shape,
             color = Color.White.copy(alpha = 0.1f),
             border = null,
         ) {
@@ -394,7 +405,10 @@ internal fun CatalogSortFilterMenu(
             cinemaEffectEnabled = LocalAbsoluteCinemaEverywhere.current,
         )
         if (expanded) {
+            val dialogShape = RoundedCornerShape(28.dp)
             AlertDialog(
+                modifier = Modifier.glassSurface(dialogShape),
+                containerColor = if (glassEnabled) Color(0x9920272e) else AlertDialogDefaults.containerColor,
                 onDismissRequest = { expanded = false },
                 title = {
                     Text(
@@ -406,7 +420,7 @@ internal fun CatalogSortFilterMenu(
                 },
                 text = {
                     LazyColumn(
-                        modifier = Modifier.fillMaxHeight(0.68f),
+                        modifier = if (glassEnabled) Modifier else Modifier.fillMaxHeight(0.68f),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         item {
@@ -466,7 +480,8 @@ private fun CatalogMenuChoiceRow(
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(9.dp)
+    val radius = if (glassEnabled) 18.dp else 9.dp
+    val shape = RoundedCornerShape(radius)
     Box(Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
@@ -499,7 +514,7 @@ private fun CatalogMenuChoiceRow(
         }
         InteractionFocusFrame(
             visible = focused,
-            cornerRadius = 9.dp,
+            cornerRadius = radius,
             cinemaEffectEnabled = LocalAbsoluteCinemaEverywhere.current,
         )
     }
@@ -521,7 +536,7 @@ internal fun PrintedWasteSelector(
 internal fun PrintedWasteSelectorContent(state: OpenNowUiState, game: GameInfo, onDismiss: () -> Unit,
     onRetry: () -> Unit, onLaunch: (String?) -> Unit, onSettingsChange: (AppSettings) -> Unit,
     modifier: Modifier = Modifier,
-    onUnavailable: () -> Unit = {}) {
+    onUnavailable: () -> Unit = {}) = ExpressiveSection(enabled = !LocalSpaceUiPresentation.current) {
     BackHandler(onBack = onDismiss)
     val queue = state.printedWasteQueue
     var queueTimeMs by remember(queue) { mutableStateOf(queue?.nowEpochMs() ?: 0L) }
@@ -596,99 +611,22 @@ internal fun PrintedWasteSelectorContent(state: OpenNowUiState, game: GameInfo, 
             }
         }
     }
-    val context = LocalContext.current
-
-    BoxWithConstraints(
-        Modifier
-            .fillMaxSize()
-            .lockedFocusGroup()
-            .background(Color.Black.copy(alpha = 0.72f))
-            .clickable(enabled = false) {},
-    ) {
-        val phoneLandscape = isPhoneLandscape(maxWidth, maxHeight)
-        Box(
-            Modifier.fillMaxSize(),
-            contentAlignment = if (phoneLandscape) Alignment.CenterEnd else Alignment.Center,
-        ) {
-            Card(
-                modifier = modifier
-                    .then(
-                        if (phoneLandscape) {
-                            Modifier
-                                .padding(end = 12.dp)
-                                .fillMaxWidth(0.9f)
-                                .fillMaxHeight(0.9f)
-                        } else {
-                            Modifier
-                                .fillMaxWidth(0.94f)
-                                .fillMaxHeight(0.82f)
-                        },
-                    ),
-                colors = CardDefaults.cardColors(containerColor = if (LocalSpaceUiPresentation.current) SpaceInk else Panel, contentColor = TextPrimary),
-                shape = RoundedCornerShape(if (LocalSpaceUiPresentation.current) 8.dp else 22.dp),
-            ) {
-                if (phoneLandscape) {
-                    Row(
-                        Modifier.fillMaxSize().padding(14.dp),
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        PrintedWasteGameSummary(
-                            game = game,
-                            modifier = Modifier
-                                .width(190.dp)
-                                .fillMaxHeight(),
-                        )
-                        PrintedWasteOptionsColumn(
-                            state = state,
-                            regionGroups = regionGroups,
-                            locations = locations,
-                            selectedZoneId = selectedZoneId,
-                            selectedZone = selectedZone,
-                            autoLocation = autoLocation,
-                            showRecommendedCard = !LocalSpaceUiPresentation.current,
-                            onSelectZone = { selectedZoneId = it },
-                            onDismiss = onDismiss,
-                            onDefault = { onLaunch(null) },
-                            onLaunch = launchSelectedZone,
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight(),
-                        )
-                    }
-                } else {
-                    Column(Modifier.fillMaxSize().padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            UrlImage(
-                                gameTvBannerImageUrl(context, game),
-                                Modifier
-                                    .width(98.dp)
-                                    .aspectRatio(16f / 9f)
-                                    .clip(RoundedCornerShape(12.dp)),
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(game.title, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(stringResource(R.string.catalog_free_tier_routing), color = TextMuted, style = MaterialTheme.typography.bodySmall)
-                            }
-                        }
-                        PrintedWasteOptionsColumn(
-                            state = state,
-                            regionGroups = regionGroups,
-                            locations = locations,
-                            selectedZoneId = selectedZoneId,
-                            selectedZone = selectedZone,
-                            autoLocation = autoLocation,
-                            showRecommendedCard = !LocalSpaceUiPresentation.current,
-                            onSelectZone = { selectedZoneId = it },
-                            onDismiss = onDismiss,
-                            onDefault = { onLaunch(null) },
-                            onLaunch = launchSelectedZone,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
-            }
+    Box(Modifier.fillMaxSize().lockedFocusGroup()) {
+        LaunchSelectorCard(game, stringResource(R.string.catalog_free_tier_routing), modifier, .94f, .82f) { layout ->
+            PrintedWasteOptionsColumn(
+                state = state,
+                regionGroups = regionGroups,
+                locations = locations,
+                selectedZoneId = selectedZoneId,
+                selectedZone = selectedZone,
+                autoLocation = autoLocation,
+                showRecommendedCard = !LocalSpaceUiPresentation.current,
+                onSelectZone = { selectedZoneId = it },
+                onDismiss = onDismiss,
+                onDefault = { onLaunch(null) },
+                onLaunch = launchSelectedZone,
+                modifier = layout,
+            )
         }
     }
 
@@ -756,27 +694,6 @@ internal fun PrintedWasteSelectorContent(state: OpenNowUiState, game: GameInfo, 
 }
 
 @Composable
-private fun PrintedWasteGameSummary(
-    game: GameInfo,
-    modifier: Modifier = Modifier,
-) {
-    val context = LocalContext.current
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        UrlImage(
-            gameTvBannerImageUrl(context, game),
-            Modifier
-                .fillMaxWidth()
-                .aspectRatio(16f / 9f)
-                .clip(RoundedCornerShape(16.dp)),
-        )
-        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(game.title, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(stringResource(R.string.catalog_free_tier_routing), color = TextMuted, style = MaterialTheme.typography.bodySmall, maxLines = 1)
-        }
-    }
-}
-
-@Composable
 private fun PrintedWasteOptionsColumn(
     state: OpenNowUiState,
     regionGroups: List<Pair<String, List<PrintedWasteLocation>>>,
@@ -809,19 +726,16 @@ private fun PrintedWasteOptionsColumn(
             zoneListState.animateScrollToItem(index + headingsAbove)
         }
     }
-    LaunchedEffect(state.printedWasteLoading, autoLocation != null) {
-        val initialFocusRequester = if (!state.printedWasteLoading && autoLocation != null) {
-            launchFocusRequester
-        } else {
-            defaultFocusRequester
-        }
-        requestFocusWithRetry(initialFocusRequester)
+    // The highlighted server should receive the first direction after the queue loads.
+    val listAvailable = !state.printedWasteLoading && locations.isNotEmpty()
+    LaunchedEffect(listAvailable) {
+        requestFocusWithRetry(if (listAvailable) zoneListFocusRequester else defaultFocusRequester, initialDelayMs = 0)
     }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (state.printedWasteLoading) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                    ExpressiveLoading(54.dp)
                     Text(stringResource(R.string.catalog_checking_queues), color = TextMuted)
                 }
             }
@@ -837,6 +751,10 @@ private fun PrintedWasteOptionsColumn(
                 modifier = Modifier
                     .weight(1f)
                     .focusRequester(zoneListFocusRequester)
+                    .focusProperties {
+                        left = defaultFocusRequester
+                        right = launchFocusRequester
+                    }
                     .onFocusChanged { listFocused = it.isFocused }
                     .onPreviewKeyEvent { event ->
                         if (isTvActivateKey(event)) {
@@ -875,22 +793,23 @@ private fun PrintedWasteOptionsColumn(
                         }
                     }
                     .focusable(enabled = locations.isNotEmpty()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 regionGroups.forEach { (region, regionLocations) ->
                     item(key = "region:$region") {
                         Text(
                             region,
-                            color = TextMuted,
-                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(top = 6.dp, bottom = 2.dp),
                         )
                     }
-                    items(regionLocations, key = { it.primary.zoneId }) { location ->
+                    itemsIndexed(regionLocations, key = { _, item -> item.primary.zoneId }) { index, location ->
                         val isCurrent = location.primary.zoneId == selectedZoneId
                         PrintedWasteLocationRow(
                             location = location,
+                            rowShape = groupedRowShape(index, regionLocations.lastIndex),
                             selected = isCurrent,
                             focused = isCurrent && listFocused,
                             listFocused = listFocused,
@@ -908,33 +827,30 @@ private fun PrintedWasteOptionsColumn(
                 SpaceControl(
                     stringResource(R.string.store_selector_default),
                     Modifier.weight(1f).focusRequester(defaultFocusRequester)
-                        .focusProperties { if (!state.printedWasteLoading && locations.isNotEmpty()) up = zoneListFocusRequester },
+                        .focusProperties { if (listAvailable) up = zoneListFocusRequester },
                     minHeight = 52.dp,
                     onClick = onDefault,
                 )
                 SpaceControl(stringResource(R.string.action_launch), Modifier.weight(1f).focusRequester(launchFocusRequester).focusProperties { up = zoneListFocusRequester },
                     filled = true, enabled = !state.printedWasteLoading && selectedZone != null, onClick = onLaunch)
             } else {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) }
-            OutlinedButton(
-                onClick = onDefault,
-                modifier = Modifier
-                    .weight(1f)
-                    .focusRequester(defaultFocusRequester)
-                    .focusProperties { if (!state.printedWasteLoading && locations.isNotEmpty()) up = zoneListFocusRequester },
-            ) {
-                Text(stringResource(R.string.store_selector_default), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            Button(
-                onClick = onLaunch,
-                enabled = !state.printedWasteLoading && selectedZone != null,
-                modifier = Modifier
-                    .weight(1f)
-                    .focusRequester(launchFocusRequester)
-                    .focusProperties { up = zoneListFocusRequester },
-            ) {
-                Text(stringResource(R.string.action_launch), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
+                TextButton(onClick = onDismiss, contentPadding = PaddingValues(horizontal = 6.dp)) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+                LaunchSelectorAction(
+                    label = stringResource(R.string.store_selector_default),
+                    tonal = true,
+                    modifier = Modifier.weight(1f).focusRequester(defaultFocusRequester)
+                        .focusProperties { if (listAvailable) up = zoneListFocusRequester },
+                    onClick = onDefault,
+                )
+                LaunchSelectorAction(
+                    label = stringResource(R.string.action_launch),
+                    enabled = !state.printedWasteLoading && selectedZone != null,
+                    modifier = Modifier.weight(1f).focusRequester(launchFocusRequester)
+                        .focusProperties { up = zoneListFocusRequester },
+                    onClick = onLaunch,
+                )
             }
         }
     }
@@ -947,8 +863,8 @@ private fun RecommendedPrintedWasteCard(location: PrintedWasteLocation) {
     Surface(
         contentColor = TextPrimary,
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(if (LocalSpaceUiPresentation.current) 4.dp else 16.dp),
-        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+        shape = RoundedCornerShape(24.dp),
+        color = accentSurface(),
     ) {
         Row(
             Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
@@ -1011,6 +927,7 @@ private fun printedWasteLocationDetail(location: PrintedWasteLocation): String {
 @Composable
 private fun PrintedWasteLocationRow(
     location: PrintedWasteLocation,
+    rowShape: RoundedCornerShape,
     selected: Boolean,
     focused: Boolean,
     listFocused: Boolean,
@@ -1031,8 +948,8 @@ private fun PrintedWasteLocationRow(
                 .focusProperties { canFocus = false }
                 .then(if (motion != null) Modifier.clickable(
                     interactionSource = motion.source, indication = null, onClick = onClick,
-                ) else Modifier.clickable(onClick = onClick)),
-            shape = RoundedCornerShape(if (space) 4.dp else 12.dp),
+                ) else Modifier.selectable(selected, role = Role.RadioButton, onClick = onClick)),
+            shape = if (space) RoundedCornerShape(4.dp) else if (selected) RoundedCornerShape(20.dp) else rowShape,
             color = if (focused) {
                 Color.White.copy(alpha = 0.16f)
             } else if (selected) {
@@ -1048,7 +965,8 @@ private fun PrintedWasteLocationRow(
             },
         ) {
             BoxWithConstraints(Modifier.fillMaxWidth()) {
-                val compact = maxWidth < 520.dp
+                // A short landscape picker has room beside the name, but little vertical space.
+                val compact = maxWidth < 420.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
                 val nameBlock: @Composable ColumnScope.() -> Unit = {
                     Text(
                         location.title,
@@ -1090,6 +1008,14 @@ private fun PrintedWasteLocationRow(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        if (selected && !space) {
+                            Icon(
+                                Icons.Rounded.Check,
+                                stringResource(R.string.store_selector_selected),
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
                         Column(Modifier.weight(1f), content = nameBlock)
                         PrintedWasteZoneMetrics(zoneOption)
                     }
@@ -1098,7 +1024,7 @@ private fun PrintedWasteLocationRow(
         }
         ControllerFocusFrame(
             visible = !space && shouldShowActiveSelectionOutline(selected, liveSelectedOutlines),
-            cornerRadius = 12.dp,
+            cornerRadius = 20.dp,
             tint = LocalActiveSelectionColor.current,
             secondaryTint = LocalActiveSelectionSecondaryColor.current,
         )
@@ -1168,25 +1094,21 @@ internal fun ProviderPicker(
     providers: List<LoginProvider>,
     selected: LoginProvider,
     onSelect: (LoginProvider) -> Unit,
-    serviceName: String? = null,
 ) {
     var expanded by remember { mutableStateOf(false) }
     BackHandler(enabled = expanded) { expanded = false }
     Box {
-        if (serviceName == null) {
-            OutlinedButton(onClick = { expanded = true }) { Text(selected.displayName) }
-        } else {
-            val label = if (selected.code.equals("NVIDIA", ignoreCase = true)) serviceName
-                else "$serviceName · ${selected.displayName}"
-            FilterChip(
-                selected = true,
-                onClick = { expanded = true },
-                label = { Text(label) },
-                trailingIcon = {
-                    Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = null, modifier = Modifier.size(16.dp))
-                },
-            )
-        }
+        val serviceName = stringResource(R.string.login_service_nvidia)
+        val label = if (selected.code.equals("NVIDIA", ignoreCase = true)) serviceName
+            else "$serviceName · ${selected.displayName}"
+        FilterChip(
+            selected = true,
+            onClick = { expanded = true },
+            label = { Text(label) },
+            trailingIcon = {
+                Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = null, modifier = Modifier.size(16.dp))
+            },
+        )
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             providers.forEach { provider ->
                 DropdownMenuItem(
@@ -1227,6 +1149,7 @@ internal fun UrlImage(
     modifier: Modifier = Modifier,
     fallbackUrl: String? = null,
     contentScale: ContentScale = ContentScale.Crop,
+    fullscreen: Boolean = false,
 ) {
     val source = url?.trim().orEmpty()
     val fallbackSource = fallbackUrl?.trim()?.takeIf { it.isNotBlank() && it != source }
@@ -1256,7 +1179,7 @@ internal fun UrlImage(
             }
         }
     }
-    Box(modifier.background(OpenNowPalette.ImagePlaceholder), contentAlignment = Alignment.Center) {
+    Box(modifier.background(if (fullscreen) Color.Black else OpenNowPalette.ImagePlaceholder), contentAlignment = Alignment.Center) {
         // Always mount the request. Coil serves memory hits immediately and bounds cache misses in
         // the application ImageLoader; skipping composition during a fling made recycled cards
         // appear to reload when the user reversed direction.
@@ -1281,7 +1204,7 @@ internal fun UrlImage(
             }
         }
         when (imageState) {
-            UrlImageState.Loading -> LoadingShimmer(Modifier.fillMaxSize())
+            UrlImageState.Loading -> if (fullscreen) ExpressiveLoading(48.dp) else LoadingShimmer(Modifier.fillMaxSize())
             UrlImageState.Loaded -> Unit
             UrlImageState.Empty,
             UrlImageState.Failed,
@@ -1405,8 +1328,9 @@ internal fun OpenNowAppIcon(
     size: androidx.compose.ui.unit.Dp,
     animate: Boolean = false,
     boosteroid: Boolean = false,
+    description: String = stringResource(R.string.app_name),
 ) {
-    val spin = if (animate) {
+    val spin = if (animate && !LocalReduceMotion.current) {
         val transition = rememberInfiniteTransition(label = "active-app-icon")
         transition.animateFloat(
             initialValue = 0f,
@@ -1445,7 +1369,7 @@ internal fun OpenNowAppIcon(
         } else Modifier
     Image(
         painter = painterResource(if (boosteroid) R.drawable.opennow_logo_mark else R.drawable.opennow_icon),
-        contentDescription = "OpenNOW",
+        contentDescription = description,
         modifier = Modifier
             .size(size)
             .then(motionModifier)

@@ -4,11 +4,11 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -36,6 +36,9 @@ internal fun SettingsDetailHeader(
     var backFocused by remember { mutableStateOf(false) }
     val rowStyle = controlRowStyle()
     val space = LocalSpaceUiPresentation.current
+    val inlineTitle = !space && !showHardwareBackHint
+    // The clickable modifier draws outside Surface's own clip. Bound the ripple to the same shape.
+    val backClick = Modifier.clip(CircleShape).clickable(onClick = onBack)
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -52,10 +55,10 @@ internal fun SettingsDetailHeader(
                                     LocalAbsoluteCinemaEffects.current,
                                     LocalActiveSelectionColor.current,
                                 ),
-                                shape = RoundedCornerShape(999.dp),
+                                shape = CircleShape,
                             )
-                            .clickable(onClick = onBack),
-                        shape = RoundedCornerShape(999.dp),
+                            .then(backClick),
+                        shape = CircleShape,
                         color = if (backFocused) MaterialTheme.colorScheme.primary.copy(alpha = 0.24f) else Color.Transparent,
                     ) {
                         Row(
@@ -126,26 +129,33 @@ internal fun SettingsDetailHeader(
                     Surface(
                         modifier = Modifier
                             .size(48.dp)
-                            .border(1.dp, rowStyle.supportingColor.copy(alpha = 0.5f), CircleShape)
-                            .clickable(onClick = onBack),
+                            .then(backClick),
                         shape = CircleShape,
-                        color = Color.Transparent,
+                        color = if (space) MaterialTheme.colorScheme.surfaceVariant else accentSurface(),
                     ) {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_arrow_back),
                                 contentDescription = stringResource(R.string.action_back),
-                                tint = rowStyle.labelColor,
+                                tint = if (space) rowStyle.labelColor else MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(21.dp),
                             )
                         }
                     }
                 }
             }
-            Spacer(Modifier.weight(1f))
+            if (inlineTitle && title.isNotBlank()) {
+                Text(
+                    title,
+                    modifier = Modifier.weight(1f).padding(start = 14.dp),
+                    color = rowStyle.labelColor,
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                )
+            } else Spacer(Modifier.weight(1f))
             actions()
         }
-        if (title.isNotBlank() || !summary.isNullOrBlank()) Column(Modifier.fillMaxWidth()) {
+        if (!inlineTitle && title.isNotBlank()) {
             Text(
                 title,
                 color = rowStyle.labelColor,
@@ -154,14 +164,14 @@ internal fun SettingsDetailHeader(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (!summary.isNullOrBlank()) Text(
-                summary,
-                color = rowStyle.supportingColor,
-                style = MaterialTheme.typography.bodyMedium,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
         }
+        if (!summary.isNullOrBlank()) Text(
+            summary,
+            color = rowStyle.supportingColor,
+            style = MaterialTheme.typography.bodyMedium,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

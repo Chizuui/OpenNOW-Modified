@@ -6,6 +6,39 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SpaceUiTest {
+    @Test fun offlineTouchEditorRequestsLandscapeOnlyWhileOpenInFullscreen() {
+        val portrait = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        fun orientation(open: Boolean, multiWindow: Boolean = false, space: Boolean = false) =
+            openNowRequestedOrientation(portrait, streamLocked = false, streamPanelExpanded = false,
+                appLandscapeLocked = space, inMultiWindow = multiWindow, touchEditorOpen = open)
+
+        assertEquals(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE, orientation(true))
+        assertEquals(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED, orientation(true, multiWindow = true))
+        assertEquals(portrait, orientation(false))
+        assertEquals(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE, orientation(false, space = true))
+    }
+
+    @Test fun setupAndBrowsingUseTheSameSavedModeRegardlessOfReward() {
+        val session = AuthSession(defaultProvider(), AuthTokens("test", expiresAt = 0L), AuthUser("1", "Test"))
+        for (space in listOf(true, false)) for (unlocked in listOf(true, false)) {
+            val settings = AppSettings(experimentalSpaceUi = space)
+            val firstRun = OpenNowUiState(
+                authSession = session,
+                page = AppPage.Home,
+                settings = settings,
+                appearanceCustomizationUnlocked = unlocked,
+            )
+            val home = firstRun.copy(settings = settings.completingSetupFlow())
+            assertTrue(firstRun.showsSetupFlow)
+            assertFalse(home.showsSetupFlow)
+            assertEquals(space, firstRun.usesSpaceUiTheme)
+            assertEquals(home.usesSpaceUiTheme, firstRun.usesSpaceUiTheme)
+            assertEquals(space, home.copy(settings = home.settings.restartingSetupFlow()).usesSpaceUiTheme)
+            assertFalse(home.copy(page = AppPage.Stream).usesSpaceUiTheme)
+            assertFalse(firstRun.copy(authSession = null).usesSpaceUiTheme)
+        }
+    }
+
     @Test fun tallArtworkIsLimitedToTvAndTabletProfiles() {
         assertFalse(shouldUseSpacePortraitArtwork(tvProfile = false, smallestScreenWidthDp = 392))
         assertFalse(shouldUseSpacePortraitArtwork(tvProfile = false, smallestScreenWidthDp = 599))
@@ -59,6 +92,15 @@ class SpaceUiTest {
             openNowRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED, false, false, false))
         assertEquals(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR,
             openNowRequestedOrientation(0, true, true, false))
+    }
+
+    @Test fun multiWindowLetsTheSystemChooseOrientationDuringAStream() {
+        assertEquals(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+            openNowRequestedOrientation(0, true, false, false, inMultiWindow = true))
+        assertEquals(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+            openNowRequestedOrientation(0, true, false, true, inMultiWindow = true))
+        assertEquals(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
+            openNowRequestedOrientation(0, true, false, false, inMultiWindow = false))
     }
 
     @Test fun libraryKeepsItsSearchFiltersAndOrdering() {

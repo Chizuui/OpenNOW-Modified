@@ -1,9 +1,11 @@
 package com.opencloudgaming.opennow
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -23,6 +25,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -34,10 +37,12 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathOperation
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -142,6 +147,14 @@ private fun buttonPath(bounds: Size, form: TouchSkinForm, inset: Float, shape: T
     return path
 }
 
+/** Crop guides and saved square artwork use the same outline, including on wide shoulders. */
+internal fun iconMask(bounds: Size, form: TouchSkinForm, shape: TouchButtonShape): Path {
+    val side = bounds.minDimension
+    return buttonPath(Size(side, side), form, 0f, shape, shoulder = false).apply {
+        translate(Offset((bounds.width - side) / 2f, (bounds.height - side) / 2f))
+    }
+}
+
 private fun shoulderPath(bounds: Size, form: TouchSkinForm, inset: Float): Path {
     val path = Path()
     val width = bounds.width - inset * 2f
@@ -187,9 +200,10 @@ private fun DrawScope.drawTouchSurface(
     pressed: Boolean,
     fill: Color = colors.fillFor(pressed),
     rim: Boolean = form.capRim,
+    outlineOpacity: Float = 1f,
     pathFor: (Float) -> Path,
 ) {
-    val border = colors.borderFor(pressed)
+    val border = colors.borderFor(pressed).let { it.copy(alpha = it.alpha * outlineOpacity) }
     val borderWidth = colors.borderWidthFor(pressed).toPx()
     val outline = pathFor(borderWidth / 2f)
 
@@ -224,10 +238,10 @@ private fun DrawScope.drawTouchSurface(
         drawPath(outline, border, style = Stroke(width = borderWidth))
     }
 
-    if (rim) {
+    if (rim && outlineOpacity > 0f) {
         drawPath(
             path = pathFor(borderWidth + size.minDimension * 0.10f),
-            color = colors.sheen(0.28f),
+            color = colors.sheen(0.28f * outlineOpacity),
             style = Stroke(width = (borderWidth * 0.7f).coerceAtLeast(1f)),
         )
     }
@@ -609,15 +623,51 @@ private fun DrawScope.drawTouchStick(
 
 /** Blank caps are a supported look; the d-pad arrowheads are not optional, a bare cross is unusable. */
 @Composable
-private fun TouchButtonLabel(label: String, pressed: Boolean, sizeSp: Float, appearanceKey: String, availableWidth: Dp) {
+private fun rememberTouchIcon(appearance: TouchButtonAppearance?): ImageBitmap? {
+    if (!LocalTouchButtonLabels.current) return null
+    val image = appearance?.customIcon ?: return null
+    return remember(image) { decodeTouchButtonImage(image)?.asImageBitmap() }
+}
+
+@Composable
+private fun BoxScope.TouchButtonLabel(
+    label: String,
+    pressed: Boolean,
+    sizeSp: Float,
+    appearanceKey: String,
+    availableWidth: Dp,
+    bitmap: ImageBitmap?,
+    shoulder: Boolean = false,
+) {
     if (!LocalTouchButtonLabels.current) return
     val colors = LocalTouchSkin.current
     val form = LocalTouchSkinForm.current
     val appearance = LocalTouchButtonAppearances.current[appearanceKey]
+    val iconSize = Modifier.size((sizeSp * 1.5f).dp)
+    if (bitmap != null && appearance != null) {
+        Image(
+            bitmap = bitmap,
+            contentDescription = appearance.label.ifBlank { label },
+            modifier = if (!appearance.fullSizeIcon) iconSize else Modifier.matchParentSize().drawWithCache {
+                val mask = if (bitmap.width == bitmap.height) {
+                    iconMask(size, form, appearance.shape)
+                } else {
+                    // Older layouts can contain rectangular images.
+                    buttonPath(size, form, 0f, appearance.shape, shoulder)
+                }
+                onDrawWithContent {
+                    clipPath(mask) { this@onDrawWithContent.drawContent() }
+                }
+            },
+            filterQuality = androidx.compose.ui.graphics.FilterQuality.High,
+            alpha = colors.glyphFor(pressed).alpha,
+        )
+        return
+    }
     val icon = TouchButtonIcon.entries.firstOrNull { it.name == appearance?.icon }
     if (icon != null) {
         Icon(icon.vector, contentDescription = appearance?.label?.takeIf { it.isNotBlank() } ?: stringResource(icon.labelRes),
-            tint = colors.glyphFor(pressed), modifier = Modifier.size((sizeSp * 1.5f).dp))
+            tint = colors.glyphFor(pressed), modifier = iconSize)
         return
     }
     val text = appearance?.label?.takeIf { it.isNotBlank() } ?: label
@@ -643,26 +693,33 @@ internal fun TouchCapFace(
     diameter: Dp,
     modifier: Modifier = Modifier,
     appearanceKey: String = label,
+    sizeScale: Float = LocalTouchButtonAppearances.current[appearanceKey]?.effectiveSizeScale() ?: 1f,
 ) {
     val colors = LocalTouchSkin.current
     val form = LocalTouchSkinForm.current
-    val shape = LocalTouchButtonAppearances.current[appearanceKey]?.shape ?: TouchButtonShape.Theme
-    val sizeScale = LocalTouchButtonAppearances.current[appearanceKey]?.effectiveSizeScale() ?: 1f
+    val appearance = LocalTouchButtonAppearances.current[appearanceKey]
+    val bitmap = rememberTouchIcon(appearance)
+    val shape = appearance?.shape ?: TouchButtonShape.Theme
     val scale = if (pressed) form.pressScale else 1f
     Box(
         modifier
             .size(diameter * sizeScale)
             .graphicsLayer {
+                alpha = appearance?.opacity ?: 1f
                 scaleX = scale
                 scaleY = scale
             }
             .drawBehind {
-                drawTouchSurface(colors, form, pressed) { inset -> buttonPath(size, form, inset, shape, shoulder = false) }
+                if (bitmap == null || appearance?.fullSizeIcon != true) {
+                    drawTouchSurface(colors, form, pressed, outlineOpacity = appearance?.outlineOpacity ?: 1f) { inset ->
+                        buttonPath(size, form, inset, shape, shoulder = false)
+                    }
+                }
             },
         contentAlignment = Alignment.Center,
     ) {
         // The legend tracks the cap so the size sliders move the whole control, not just its outline.
-        TouchButtonLabel(label, pressed, sizeSp = (diameter.value * sizeScale * 0.3f).coerceIn(7f, 20f), appearanceKey = appearanceKey, availableWidth = diameter * sizeScale * 0.8f)
+        TouchButtonLabel(label, pressed, bitmap = bitmap, sizeSp = (diameter.value * sizeScale * 0.3f).coerceIn(7f, 20f), appearanceKey = appearanceKey, availableWidth = diameter * sizeScale * 0.8f)
     }
 }
 
@@ -684,8 +741,10 @@ internal fun TouchShoulderFace(
 ) {
     val colors = LocalTouchSkin.current
     val form = LocalTouchSkinForm.current
-    val shape = LocalTouchButtonAppearances.current[appearanceKey]?.shape ?: TouchButtonShape.Theme
-    val sizeScale = LocalTouchButtonAppearances.current[appearanceKey]?.effectiveSizeScale() ?: 1f
+    val appearance = LocalTouchButtonAppearances.current[appearanceKey]
+    val bitmap = rememberTouchIcon(appearance)
+    val shape = appearance?.shape ?: TouchButtonShape.Theme
+    val sizeScale = appearance?.effectiveSizeScale() ?: 1f
     val faceSize = touchShoulderFaceSize(width.value, height.value, shape)
     val faceWidth = faceSize.width.dp * sizeScale
     val faceHeight = faceSize.height.dp * sizeScale
@@ -695,17 +754,20 @@ internal fun TouchShoulderFace(
             .width(faceWidth)
             .height(faceHeight)
             .graphicsLayer {
+                alpha = appearance?.opacity ?: 1f
                 scaleX = scale
                 scaleY = scale
             }
             .drawBehind {
-                drawTouchSurface(colors, form, pressed, rim = false) { inset ->
-                    buttonPath(size, form, inset, shape, shoulder = true)
+                if (bitmap == null || appearance?.fullSizeIcon != true) {
+                    drawTouchSurface(colors, form, pressed, rim = false, outlineOpacity = appearance?.outlineOpacity ?: 1f) { inset ->
+                        buttonPath(size, form, inset, shape, shoulder = true)
+                    }
                 }
             },
         contentAlignment = Alignment.Center,
     ) {
-        TouchButtonLabel(label, pressed, sizeSp = (faceHeight.value * 0.44f).coerceIn(7f, 18f), appearanceKey = appearanceKey, availableWidth = faceWidth * 0.82f)
+        TouchButtonLabel(label, pressed, bitmap = bitmap, sizeSp = (faceHeight.value * 0.44f).coerceIn(7f, 18f), appearanceKey = appearanceKey, availableWidth = faceWidth * 0.82f, shoulder = true)
     }
 }
 

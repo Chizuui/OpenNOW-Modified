@@ -1,5 +1,6 @@
 package com.opencloudgaming.opennow
 
+import android.app.Dialog
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.view.KeyEvent
@@ -26,6 +27,8 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performTouchInput
@@ -33,7 +36,9 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.swipe
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -66,7 +71,7 @@ class TouchOverlayModeInstrumentedTest {
                             onButtonTone = {},
                             layoutEditing = false,
                             onSaveAllOffsets = {},
-                            onButtonAppearanceChange = { _, _ -> },
+                            onButtonEdit = { },
                         )
                     }
                 }
@@ -101,6 +106,57 @@ class TouchOverlayModeInstrumentedTest {
         assertGamepad()
     }
 
+    @Test fun hidingTheControllerOnlyHidesItsDrawingAndPreservesHeldAndNewPresses() {
+        val input = RecordingInput()
+        var hidden by mutableStateOf(false)
+        var editing by mutableStateOf(false)
+        compose.setContent {
+            OpenNowTheme(AppSettings(), physicalControllerConnected = false) {
+                Box(Modifier.fillMaxSize().background(Color.Magenta)) {
+                    TouchOverlay(
+                        client = input,
+                        mouseOutput = input,
+                        touch = AndroidTouchSettings(),
+                        onButtonTone = {},
+                        layoutEditing = editing,
+                        onSaveAllOffsets = {},
+                        onButtonEdit = { },
+                        controlsHidden = hidden,
+                    )
+                }
+            }
+        }
+
+        val button = compose.onNodeWithText("A")
+        val position = button.fetchSemanticsNode().boundsInRoot.center
+        fun buttonHasVisiblePixels(): Boolean {
+            val screenshot = compose.onRoot().captureToImage().asAndroidBitmap()
+            return screenshot.getPixel(position.x.toInt(), position.y.toInt()) != android.graphics.Color.MAGENTA
+        }
+        assertTrue(buttonHasVisiblePixels())
+        button.performTouchInput { down(center) }
+        compose.runOnIdle {
+            assertEquals(listOf("gamepad4096:true"), input.calls)
+            hidden = true
+        }
+        assertFalse(buttonHasVisiblePixels())
+        compose.runOnIdle { assertEquals(listOf("gamepad4096:true"), input.calls) }
+        button.performTouchInput { up() }
+        button.performTouchInput { click() }
+        compose.runOnIdle {
+            assertEquals(
+                listOf("gamepad4096:true", "gamepad4096:false", "gamepad4096:true", "gamepad4096:false"),
+                input.calls,
+            )
+            editing = true
+        }
+        assertTrue(buttonHasVisiblePixels())
+        compose.runOnIdle { editing = false }
+        assertFalse(buttonHasVisiblePixels())
+        compose.runOnIdle { hidden = false }
+        assertTrue(buttonHasVisiblePixels())
+    }
+
     @Test fun mouseButtonDragsWhileWasdIsHeldByAnotherFinger() {
         val input = RecordingInput()
         showKeyboardOverlay(input, AndroidTouchSettings(mouseButtonDragEnabled = true))
@@ -128,6 +184,51 @@ class TouchOverlayModeInstrumentedTest {
         }
     }
 
+    @Test fun individualButtonsCanEnableOrDisableDragAiming() {
+        val input = RecordingInput()
+        val touch = AndroidTouchSettings(mouseButtonDragEnabled = true)
+            .withButtonAppearance("keyboard_f", TouchButtonAppearance(aimOnDrag = true))
+            .withButtonAppearance("keyboard_lmb", TouchButtonAppearance(aimOnDrag = false))
+        showKeyboardOverlay(input, touch)
+        val key = buttonCenter("F")
+        val mouse = buttonCenter("LMB")
+        val slop = ViewConfiguration.get(compose.activity).scaledTouchSlop
+
+        compose.onRoot().performTouchInput {
+            down(key)
+            moveTo(key - Offset(slop + 20f, 0f))
+            up()
+            down(mouse)
+            moveTo(mouse - Offset(slop + 20f, 0f))
+            up()
+        }
+
+        compose.runOnIdle {
+            assertEquals(listOf("F:true", "move:-40,0", "F:false", "mouse1:true", "mouse1:false"), input.calls)
+        }
+    }
+
+    @Test fun gamepadButtonCanSendMouseAimWhileHeld() {
+        val input = RecordingInput()
+        val touch = AndroidTouchSettings().withButtonAppearance("A", TouchButtonAppearance(aimOnDrag = true))
+        compose.setContent {
+            OpenNowTheme(AppSettings(), physicalControllerConnected = false) {
+                TouchOverlay(input, input, touch, {}, false, {}, {})
+            }
+        }
+        val button = buttonCenter("A")
+        val slop = ViewConfiguration.get(compose.activity).scaledTouchSlop
+        compose.onRoot().performTouchInput {
+            down(button)
+            moveTo(button - Offset(slop + 20f, 0f))
+            up()
+        }
+
+        compose.runOnIdle {
+            assertEquals(listOf("gamepad4096:true", "move:-40,0", "gamepad4096:false"), input.calls)
+        }
+    }
+
     @Test fun cancellingAMouseButtonDragReleasesItAndAllowsAnotherPress() {
         val input = RecordingInput()
         showKeyboardOverlay(input, AndroidTouchSettings(mouseButtonDragEnabled = true))
@@ -147,6 +248,79 @@ class TouchOverlayModeInstrumentedTest {
                 listOf("mouse3:true", "move:-20,0", "mouse3:false", "mouse3:true", "mouse3:false"),
                 input.calls,
             )
+        }
+    }
+
+    @Test fun focusLossReleasesLatchedMouseInputAndNewTouchesWorkWhenFocusReturns() {
+        val input = RecordingInput()
+        val touch = AndroidTouchSettings().withButtonAppearance("keyboard_lmb", TouchButtonAppearance(toggle = true))
+        showKeyboardOverlay(input, touch)
+        val button = compose.onNodeWithText("LMB")
+        button.performTouchInput { click() }
+        compose.runOnIdle { assertEquals(listOf("mouse1:true"), input.calls) }
+
+        val dialog = compose.runOnIdle {
+            Dialog(compose.activity).apply { show() }
+        }
+        try {
+            compose.waitUntil(5_000) { !compose.activity.hasWindowFocus() }
+            compose.runOnIdle {
+                assertEquals(Lifecycle.State.RESUMED, compose.activity.lifecycle.currentState)
+                assertEquals(listOf("mouse1:true", "mouse1:false"), input.calls)
+            }
+        } finally {
+            compose.runOnIdle { dialog.dismiss() }
+        }
+
+        compose.waitUntil(5_000) { compose.activity.hasWindowFocus() }
+        button.performTouchInput { click() }
+        button.performTouchInput { click() }
+        compose.runOnIdle {
+            assertEquals(listOf("mouse1:true", "mouse1:false", "mouse1:true", "mouse1:false"), input.calls)
+        }
+    }
+
+    @Test fun middleButtonSeparatesClicksFromWheelSwipes() {
+        val input = RecordingInput()
+        showKeyboardOverlay(input)
+        val middle = buttonCenter("MMB")
+        val step = input.settings.mouseScrollSensitivity.toFloat()
+        compose.onRoot().performTouchInput {
+            down(middle)
+            up()
+            down(middle)
+            moveTo(middle - Offset(0f, step * 2))
+            moveTo(middle)
+            up()
+            down(middle)
+            cancel()
+        }
+        compose.runOnIdle {
+            assertEquals(listOf("mouse2:true", "mouse2:false", "wheel:240", "wheel:-240"), input.calls)
+        }
+    }
+
+    @Test fun middleButtonHoldReleasesOnCancellation() {
+        val input = RecordingInput()
+        showKeyboardOverlay(input)
+        val middle = buttonCenter("MMB")
+        compose.onRoot().performTouchInput { down(middle) }
+        compose.mainClock.advanceTimeBy(250)
+        compose.runOnIdle { assertEquals(listOf("mouse2:true"), input.calls) }
+        compose.onRoot().performTouchInput { cancel() }
+        compose.runOnIdle { assertEquals(listOf("mouse2:true", "mouse2:false"), input.calls) }
+    }
+
+    @Test fun tildeReleasesGraveBeforeShift() {
+        val input = RecordingInput()
+        showKeyboardOverlay(input, AndroidTouchSettings(keyboardButtons = listOf(newKeyboardOverlayButton("symbol_tilde")!!)))
+        val key = buttonCenter("~")
+        compose.onRoot().performTouchInput {
+            down(key)
+            up()
+        }
+        compose.runOnIdle {
+            assertEquals(listOf("SHIFT_LEFT:true", "GRAVE:true", "GRAVE:false", "SHIFT_LEFT:false"), input.calls)
         }
     }
 
@@ -192,6 +366,48 @@ class TouchOverlayModeInstrumentedTest {
         }
     }
 
+    @Test fun switchingKeyboardPresetsRestoresRenderedButtonPositions() {
+        compose.activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        compose.waitUntil(10_000) {
+            compose.activity.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        }
+        val input = RecordingInput()
+        val f1 = KeyboardOverlayButton("endfield_f1", "function_f1", layoutIndex = 7)
+        val f2 = KeyboardOverlayButton("endfield_f2", "function_f2", layoutIndex = 8)
+        val otherF1 = KeyboardOverlayButton("wuthering_f1", "function_f1", layoutIndex = 7)
+        val endfield = newTouchPreset("Endfield", AndroidTouchSettings(keyboardButtons = listOf(f1, f2))
+            .withOffset("${f1.positionKey()}_landscape", -190f, -100f)
+            .withOffset("${f2.positionKey()}_landscape", -120f, -100f))
+        val wuthering = newTouchPreset("Wuthering Waves", AndroidTouchSettings(keyboardButtons = listOf(otherF1))
+            .withOffset("${otherF1.positionKey()}_landscape", -50f, -100f))
+        var touch by mutableStateOf(endfield.controls.copy(keyboardModeEnabled = true))
+        compose.setContent {
+            OpenNowTheme(AppSettings(), physicalControllerConnected = false) {
+                TouchOverlay(
+                    client = input,
+                    mouseOutput = input,
+                    touch = touch,
+                    layoutEditing = false,
+                    onButtonTone = {},
+                    onSaveAllOffsets = {},
+                    onButtonEdit = { },
+                )
+            }
+        }
+
+        val f1Center = buttonCenter("F1")
+        val f2Center = buttonCenter("F2")
+        assertTrue(f1Center.x < f2Center.x)
+
+        compose.runOnIdle { touch = touch.applyingTouchPreset(wuthering) }
+        compose.onNodeWithText("F2").assertDoesNotExist()
+        assertTrue(buttonCenter("F1").x > f2Center.x)
+
+        compose.runOnIdle { touch = touch.applyingTouchPreset(endfield) }
+        assertEquals(f1Center, buttonCenter("F1"))
+        assertEquals(f2Center, buttonCenter("F2"))
+    }
+
     @Test fun editingASavedLayoutKeepsPendingDragsWhenOtherControlsChange() {
         val input = RecordingInput()
         val gameKey = "gfn:test"
@@ -211,7 +427,7 @@ class TouchOverlayModeInstrumentedTest {
                     onSaveAllOffsets = { offsets ->
                         settings = settings.updateTouchLayout(gameKey, layoutId) { it.copy(offsets = it.offsets + offsets) }
                     },
-                    onButtonAppearanceChange = { _, _ -> },
+                    onButtonEdit = { },
                 )
             }
         }
@@ -257,7 +473,7 @@ class TouchOverlayModeInstrumentedTest {
                         layoutEditing = editing,
                         onButtonTone = {},
                         onSaveAllOffsets = { touch = touch.copy(offsets = touch.offsets + it) },
-                        onButtonAppearanceChange = { _, _ -> },
+                        onButtonEdit = { },
                         onKeyboardButtonAdd = { action ->
                             touch = touch.withKeyboardButtonAdded(checkNotNull(newKeyboardOverlayButton(action)))
                         },
@@ -299,9 +515,95 @@ class TouchOverlayModeInstrumentedTest {
         assertEquals(savedX, buttonCenter("MMB").x, 1f)
         compose.runOnIdle { input.calls.clear() }
         newButton.performTouchInput { click() }
+        compose.mainClock.advanceTimeBy(100) // Include the 60 ms synthesized middle click.
         compose.runOnIdle { assertEquals(listOf("mouse2:true", "mouse2:false"), input.calls) }
         compose.runOnIdle { direction = LayoutDirection.Ltr }
         assertEquals(savedX, buttonCenter("MMB").x, 1f)
+    }
+
+    @Test fun shiftScrollSendsOneNotchBetweenModifierEvents() {
+        val input = RecordingInput()
+        val button = KeyboardOverlayButton("combo", "chord:mouse_wheel_up,shift_left")
+        showKeyboardOverlay(input, AndroidTouchSettings(keyboardButtons = listOf(button)))
+        compose.onNodeWithText("↑+⇧").performTouchInput { click() }
+        compose.runOnIdle { assertEquals(listOf("SHIFT_LEFT:true", "wheel:120", "SHIFT_LEFT:false"), input.calls) }
+    }
+
+    @Test fun sprintHoldsAfterLiftAndReleasesOnSidewaysMovement() {
+        val input = RecordingInput()
+        showKeyboardOverlay(input, AndroidTouchSettings(keyboardSprintLock = true))
+        val stick = compose.onNodeWithTag("gamepad-stick-WASD")
+        stick.performTouchInput {
+            down(center)
+            moveTo(Offset(center.x, height * 0.05f))
+            up()
+        }
+        compose.runOnIdle { assertEquals(listOf("SHIFT_LEFT:true", "W:true"), input.calls) }
+        stick.performTouchInput {
+            down(center)
+            moveTo(Offset(width * 0.95f, center.y))
+            up()
+        }
+        compose.runOnIdle {
+            assertEquals(listOf("SHIFT_LEFT:false", "W:false", "D:true", "D:false"), input.calls.drop(2))
+        }
+    }
+
+    @Test fun disablingInputReleasesLatchedSprint() {
+        val input = RecordingInput()
+        var enabled by mutableStateOf(true)
+        compose.setContent {
+            OpenNowTheme(AppSettings(), physicalControllerConnected = false) {
+                TouchOverlay(input, input, AndroidTouchSettings(keyboardModeEnabled = true, keyboardSprintLock = true),
+                    {}, false, {}, {}, inputEnabled = enabled)
+            }
+        }
+        compose.onNodeWithTag("gamepad-stick-WASD").performTouchInput {
+            down(center)
+            moveTo(Offset(center.x, height * 0.05f))
+            up()
+        }
+        compose.runOnIdle { enabled = false }
+        compose.runOnIdle {
+            assertEquals(listOf("SHIFT_LEFT:true", "W:true", "SHIFT_LEFT:false", "W:false"), input.calls)
+        }
+    }
+
+    @Test fun compactWheelSelectsTwelfthKey() {
+        val input = RecordingInput()
+        val id = keyboardProgramId(true, ('a'..'l').map { "letter_$it" })
+        val button = KeyboardOverlayButton("compact", id)
+        showKeyboardOverlay(input, AndroidTouchSettings(keyboardButtons = listOf(button))
+            .withButtonAppearance(button.appearanceKey(), TouchButtonAppearance(icon = "Shoot", sizeScale = 0.1f)))
+        compose.onNodeWithContentDescription(keyboardProgram(id)!!.label).performTouchInput {
+            down(center)
+            moveTo(center + Offset(-30f, -52f))
+            up()
+        }
+        compose.waitUntil(2000) { input.calls.size >= 2 }
+        compose.runOnIdle { assertEquals(listOf("L:true", "L:false"), input.calls) }
+    }
+
+    @Test fun wheelCommitsOnlyFinalDirectionAndCancelsAtCenter() {
+        val input = RecordingInput()
+        val button = KeyboardOverlayButton("radial", "wheel:letter_x,letter_y,letter_z,ctrl_left")
+        showKeyboardOverlay(input, AndroidTouchSettings(keyboardButtons = listOf(button)))
+        val wheel = compose.onNodeWithContentDescription("✥ X · Y · Z · CTRL")
+        wheel.performTouchInput {
+            down(center)
+            moveTo(Offset(center.x, height * 0.1f))
+            moveTo(center)
+            up()
+        }
+        compose.runOnIdle { assertTrue(input.calls.isEmpty()) }
+        wheel.performTouchInput {
+            down(center)
+            moveTo(Offset(center.x, height * 0.1f))
+            moveTo(Offset(width * 0.9f, center.y))
+            up()
+        }
+        compose.waitUntil(2000) { input.calls.size >= 2 }
+        compose.runOnIdle { assertEquals(listOf("Y:true", "Y:false"), input.calls) }
     }
 
     private fun buttonCenter(label: String): Offset =
@@ -317,13 +619,106 @@ class TouchOverlayModeInstrumentedTest {
                     onButtonTone = {},
                     layoutEditing = false,
                     onSaveAllOffsets = {},
-                    onButtonAppearanceChange = { _, _ -> },
+                    onButtonEdit = { },
                 )
             }
         }
     }
 
+    @Test fun defaultGamepadSupportsBothSticksAndRepeatedButtonPressesTogether() {
+        compose.activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        compose.waitUntil(10_000) {
+            compose.activity.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        }
+        val input = RecordingInput()
+        compose.setContent {
+            OpenNowTheme(AppSettings(), physicalControllerConnected = false) {
+                TouchOverlay(input, input, AndroidTouchSettings(enabled = true), {}, false, {}, {})
+            }
+        }
+        val left = compose.onNodeWithTag("gamepad-stick-L").fetchSemanticsNode().boundsInRoot
+        val right = compose.onNodeWithTag("gamepad-stick-R").fetchSemanticsNode().boundsInRoot
+        val button = buttonCenter("A")
+        compose.onRoot().performTouchInput {
+            down(0, left.center)
+            moveTo(0, left.center - Offset(0f, left.height / 4))
+            down(1, right.center)
+            moveTo(1, right.center + Offset(right.width / 4, 0f))
+            down(2, button)
+        }
+        compose.runOnIdle {
+            assertTrue(input.movement.y < 0f)
+            assertTrue(input.camera.first > 0f)
+            assertEquals(listOf("gamepad4096:true"), input.calls)
+        }
+        compose.onRoot().performTouchInput {
+            up(2)
+            up(1)
+            down(1, button)
+            moveTo(0, left.center + Offset(left.width / 4, 0f))
+            up(1)
+        }
+        compose.runOnIdle {
+            assertTrue(input.movement.x > 0f)
+            assertEquals(0f to 0f, input.camera)
+            assertEquals(List(2) { listOf("gamepad4096:true", "gamepad4096:false") }.flatten(), input.calls)
+        }
+        compose.onRoot().performTouchInput { up(0) }
+        compose.runOnIdle { assertEquals(Offset.Zero, input.movement) }
+    }
+
+    @Test fun continuousAimZoneKeepsTurningUntilRelease() {
+        val input = RecordingInput()
+        compose.setContent {
+            LockZoneAimSurface("test-zone", input, 1f, 0.05f, 1f, AimZoneBehaviour.Continuous, Modifier.fillMaxSize())
+        }
+        compose.onRoot().performTouchInput {
+            down(center)
+            moveTo(center + Offset(50f, 0f))
+        }
+        compose.mainClock.advanceTimeBy(200)
+        compose.runOnIdle { assertTrue(input.camera.first > 0f) }
+        compose.onRoot().performTouchInput {
+            moveTo(center + Offset(30f, 0f))
+        }
+        compose.runOnIdle { assertTrue(input.camera.first > 0f) }
+        compose.onRoot().performTouchInput { up() }
+        compose.runOnIdle { assertEquals(0f to 0f, input.camera) }
+    }
+
+    @Test fun aimZoneStopsWhileHeldAndResumesInReverse() {
+        val input = RecordingInput()
+        compose.setContent {
+            LockZoneAimSurface("test-zone", input, 1f, 0.05f, 1f, AimZoneBehaviour.Swipe, Modifier.fillMaxSize())
+        }
+        compose.onRoot().performTouchInput {
+            down(center)
+            moveTo(center + Offset(24f, 0f), 16L)
+        }
+        compose.waitUntil(2000) { input.cameraSamples.lastOrNull() == (0f to 0f) }
+        compose.runOnIdle { assertTrue(input.cameraSamples.any { it.first > 0f }) }
+        compose.onRoot().performTouchInput {
+            moveTo(center + Offset(8f, 0f), 16L)
+            up()
+        }
+        compose.runOnIdle {
+            assertTrue(input.cameraSamples.any { it.first < 0f })
+            assertEquals(0f to 0f, input.camera)
+        }
+    }
+
+    @Test fun cameraCalibrationScalesAxesSeparatelyAndReleasesToNeutral() {
+        val output = RecordingInput()
+        val input = CalibratedTouchInput(output, horizontal = 2f, vertical = .5f)
+        input.setVirtualRightStick(-.8f, .8f)
+        assertEquals(-1f to .4f, output.camera)
+        input.setVirtualRightStick(0f, 0f)
+        assertEquals(0f to 0f, output.camera)
+    }
+
     private class RecordingInput : TouchOverlayInput, TouchMouseOutput {
+        val cameraSamples = java.util.concurrent.CopyOnWriteArrayList<Pair<Float, Float>>()
+        var camera = 0f to 0f
         override val settings = StreamSettings(touchMouseSensitivity = 2f)
         val calls = mutableListOf<String>()
         private val mouseButtons = MouseButtonPressSources()
@@ -343,10 +738,13 @@ class TouchOverlayModeInstrumentedTest {
             return true
         }
 
-        override fun setVirtualButton(buttonMask: Int, pressed: Boolean) = Unit
+        override fun setVirtualButton(buttonMask: Int, pressed: Boolean) {
+            if (buttonMask == 0x1000) calls += "gamepad$buttonMask:$pressed"
+        }
         override fun setVirtualTrigger(left: Boolean, pressed: Boolean) = Unit
-        override fun setVirtualLeftStick(x: Float, y: Float) = Unit
-        override fun setVirtualRightStick(x: Float, y: Float) = Unit
+        var movement = Offset.Zero
+        override fun setVirtualLeftStick(x: Float, y: Float) { movement = Offset(x, y) }
+        override fun setVirtualRightStick(x: Float, y: Float) { camera = x to y; cameraSamples.add(camera) }
         override fun setVirtualButtonFromSource(buttonMask: Int, sourceId: String, pressed: Boolean) = Unit
         override fun setVirtualTriggerFromSource(left: Boolean, sourceId: String, pressed: Boolean) = Unit
         override fun setVirtualLeftStickFromSource(sourceId: String, x: Float, y: Float) = Unit
@@ -356,6 +754,6 @@ class TouchOverlayModeInstrumentedTest {
         override fun sendDirectClickMouseClick(position: AbsoluteMousePosition) = error("Unexpected direct click")
         override fun sendTouchMouseClick() = error("Unexpected touchpad click")
         override fun sendTouchMouseRightClick() = error("Unexpected touchpad right click")
-        override fun sendTouchMouseWheel(delta: Int) = error("Unexpected scroll")
+        override fun sendTouchMouseWheel(delta: Int) { calls += "wheel:$delta" }
     }
 }

@@ -7,12 +7,14 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.only
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -43,25 +45,11 @@ private const val QUEUE_BANNER_TAG = "QueueBannerAd"
 private const val QUEUE_BANNER_RETRY_MS = 60_000L
 // Leave time for AdMob's longest configurable refresh (150 seconds) and its request to finish.
 private const val QUEUE_BANNER_FALLBACK_REFRESH_MS = 185_000L
+private val QueueBannerVerticalPadding = 8.dp
 
 @Composable
 internal fun QueueBannerAd(sessionId: String, containerColor: Color) {
     val activity = LocalActivity.current as? ComponentActivity ?: return
-    val lifecycleState by activity.lifecycle.currentStateAsState()
-    if (lifecycleState != Lifecycle.State.RESUMED) return
-
-    val consent = rememberAdConsent(activity)
-    if (!consent.canRequestAds || consent.showingForm) return
-
-    var initialized by remember(activity) { mutableStateOf(false) }
-    LaunchedEffect(activity) {
-        while (!initialized) {
-            initialized = initializeGoogleAds(activity.applicationContext)
-            if (!initialized) delay(QUEUE_BANNER_RETRY_MS)
-        }
-    }
-    if (!initialized) return
-
     BoxWithConstraints(
         Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)),
         contentAlignment = Alignment.Center,
@@ -77,53 +65,99 @@ internal fun QueueBannerAd(sessionId: String, containerColor: Color) {
             AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize(activity, widthDp)
         }
         if (adSize != AdSize.INVALID) {
-            key(activity, sessionId, adSize) {
-                QueueBannerView(activity, adSize, containerColor)
+            QueueBannerSlot(adSize) {
+                QueueBannerView(activity, sessionId, adSize, containerColor, Modifier.matchParentSize())
             }
         }
     }
 }
 
 @Composable
-private fun QueueBannerView(activity: ComponentActivity, adSize: AdSize, containerColor: Color) {
-    val banner = remember {
+internal fun QueueBannerSlot(adSize: AdSize, content: @Composable BoxScope.() -> Unit) {
+    Box {
+        // Reserve the footer before consent, SDK initialization, and ad delivery complete.
+        Spacer(
+            Modifier.fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
+                .height(adSize.height.dp + QueueBannerVerticalPadding * 2),
+        )
+        content()
+    }
+}
+
+@Composable
+private fun QueueBannerView(
+    activity: ComponentActivity,
+    sessionId: String,
+    adSize: AdSize,
+    containerColor: Color,
+    modifier: Modifier,
+) {
+    val lifecycleState by activity.lifecycle.currentStateAsState()
+    if (lifecycleState != Lifecycle.State.RESUMED) return
+
+    val consent = rememberAdConsent(activity)
+    if (!consent.canRequestAds || consent.showingForm) return
+
+    var initialized by remember(activity) { mutableStateOf(false) }
+    LaunchedEffect(activity) {
+        while (!initialized) {
+            initialized = initializeGoogleAds(activity.applicationContext)
+            if (!initialized) delay(QUEUE_BANNER_RETRY_MS)
+        }
+    }
+    if (!initialized) return
+
+    val banner = remember(activity, sessionId, adSize) {
         AdView(activity).apply {
             adUnitId = BuildConfig.QUEUE_BANNER_AD_UNIT_ID
             setAdSize(adSize)
         }
     }
-    var hasAd by remember { mutableStateOf(false) }
+    var hasAd by remember(banner) { mutableStateOf(false) }
     DisposableEffect(banner) {
+        val stats = AdDeliveryDiagnostics.queue
         val handler = Handler(Looper.getMainLooper())
         var disposed = false
         val requestAd = object : Runnable {
+            fun schedule(delayMs: Long) {
+                if (disposed) return
+                handler.removeCallbacks(this)
+                handler.postDelayed(this, delayMs)
+            }
+
+            fun retry() = schedule(if (hasAd) QUEUE_BANNER_FALLBACK_REFRESH_MS else QUEUE_BANNER_RETRY_MS)
+
             override fun run() {
                 // A request that never calls back can be retried once the SDK is idle.
                 handler.postDelayed(this, QUEUE_BANNER_FALLBACK_REFRESH_MS)
                 if (activity.lifecycle.currentState == Lifecycle.State.RESUMED && !banner.isLoading) {
                     try {
+                        stats.record(AdEvent.Request)
                         banner.loadAd(googleAdRequest())
                     } catch (error: RuntimeException) {
+                        stats.record(AdEvent.StartFailed)
+                        retry()
                         Log.w(QUEUE_BANNER_TAG, "Banner request could not start", error)
                     }
                 }
             }
         }
-        fun scheduleRequest(delayMs: Long) {
-            if (disposed) return
-            handler.removeCallbacks(requestAd)
-            handler.postDelayed(requestAd, delayMs)
-        }
         banner.adListener = object : AdListener() {
             override fun onAdLoaded() {
                 if (disposed) return
+                stats.record(AdEvent.Loaded)
                 hasAd = true
-                scheduleRequest(QUEUE_BANNER_FALLBACK_REFRESH_MS)
+                requestAd.schedule(QUEUE_BANNER_FALLBACK_REFRESH_MS)
             }
 
+            override fun onAdImpression() = stats.record(AdEvent.Impression)
+
             override fun onAdFailedToLoad(error: LoadAdError) {
+                if (disposed) return
+                stats.loadFailed(error)
                 Log.d(QUEUE_BANNER_TAG, "Banner load failed (${error.code})")
-                scheduleRequest(if (hasAd) QUEUE_BANNER_FALLBACK_REFRESH_MS else QUEUE_BANNER_RETRY_MS)
+                requestAd.retry()
             }
         }
         handler.post(requestAd)
@@ -134,18 +168,18 @@ private fun QueueBannerView(activity: ComponentActivity, adSize: AdSize, contain
         }
     }
 
-    val footer = if (hasAd) {
-        Modifier.fillMaxWidth()
-            .background(containerColor, RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp))
-            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
-            .padding(vertical = 8.dp)
-    } else {
-        Modifier
-    }
-    Box(footer, contentAlignment = Alignment.Center) {
-        AndroidView(
-            factory = { banner },
-            modifier = Modifier.size(adSize.width.dp, if (hasAd) adSize.height.dp else 0.dp),
-        )
+    val background = if (hasAd) {
+        Modifier.background(containerColor, RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp))
+    } else Modifier
+    Box(
+        modifier.then(background).windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom)),
+        contentAlignment = Alignment.Center,
+    ) {
+        key(banner) {
+            AndroidView(
+                factory = { banner },
+                modifier = Modifier.size(adSize.width.dp, if (hasAd) adSize.height.dp else 0.dp),
+            )
+        }
     }
 }

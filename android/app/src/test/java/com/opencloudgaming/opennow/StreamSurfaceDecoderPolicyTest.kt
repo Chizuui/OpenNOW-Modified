@@ -16,6 +16,32 @@ class StreamSurfaceDecoderPolicyTest {
             playStoreRelease = false))
     }
 
+    @Test fun vivoY56UsesTexturesForFullHdAnd720pHevc() {
+        val fullHd = sdr.copy(resolution = "1920x1080", aspectRatio = "16:9")
+        fun affected(settings: StreamSettings, sdk: Int = 35) =
+            needsVivoY56TextureOutput(settings, "vivo", "V2311", "V2225", sdk)
+        for (codec in listOf(VideoCodec.H264, VideoCodec.H265)) {
+            for (choice in listOf(StreamVideoOutput.Default, StreamVideoOutput.MediaCodecSurface)) {
+                val settings = fullHd.copy(codec = codec, videoOutput = choice)
+                assertTrue(affected(settings))
+                assertFalse(shouldPreferDirectSdrSurface(settings, false, affected(settings)))
+                assertTrue(shouldPreferDirectSdrSurface(settings, false, false))
+            }
+        }
+        val hd = fullHd.copy(resolution = "1280x720", codec = VideoCodec.H265, fps = 60)
+        for (choice in listOf(StreamVideoOutput.Default, StreamVideoOutput.MediaCodecSurface)) {
+            val settings = hd.copy(videoOutput = choice)
+            assertTrue(affected(settings))
+            assertFalse(shouldPreferDirectSdrSurface(settings, false, affected(settings)))
+        }
+        assertFalse(affected(hd.copy(codec = VideoCodec.H264)))
+        assertFalse(affected(hd.copy(resolution = "2560x1440")))
+        assertFalse(affected(hd, sdk = 34))
+        assertFalse(affected(fullHd, sdk = 36))
+        assertFalse(needsVivoY56TextureOutput(fullHd, "vivo", "V2352", "V2352", 35))
+        assertFalse(needsVivoY56TextureOutput(fullHd, "other", "V2311", "V2225", 35))
+    }
+
     @Test fun directSurfaceSupportsSdrAtRequestedHighFrameRates() {
         for (fps in listOf(30, 60, 120, 240, 360)) {
             for (codec in VideoCodec.values()) {

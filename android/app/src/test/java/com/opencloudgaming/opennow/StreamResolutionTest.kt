@@ -39,16 +39,29 @@ class StreamResolutionTest {
 
     @Test
     fun smartSessionLimitsMatchMembershipTier() {
-        val free = smartSessionLimitFor(SubscriptionInfo(membershipTier = "FREE"), null)
-        val performance = smartSessionLimitFor(SubscriptionInfo(membershipTier = "PERFORMANCE"), null)
-        val ultimate = smartSessionLimitFor(SubscriptionInfo(membershipTier = "ULTIMATE"), null)
+        val free = smartSessionLimitFor(SubscriptionInfo(membershipTier = "FREE"), null, "NVIDIA")
+        val performance = smartSessionLimitFor(SubscriptionInfo(membershipTier = "PERFORMANCE"), null, "TWM")
+        val ultimate = smartSessionLimitFor(SubscriptionInfo(membershipTier = "ULTIMATE"), null, "TWM")
 
-        assertEquals(1, free.limitHours)
+        assertEquals("1h", free.duration.toString())
         assertEquals(SessionTimerMode.Countdown, free.mode)
-        assertEquals(6, performance.limitHours)
+        assertEquals("6h", performance.duration.toString())
         assertEquals(SessionTimerMode.Stopwatch, performance.mode)
-        assertEquals(8, ultimate.limitHours)
+        assertEquals("8h", ultimate.duration.toString())
         assertEquals(SessionTimerMode.Stopwatch, ultimate.mode)
+    }
+
+    @Test
+    fun twmFreeSessionCountsDownFromThirtyMinutes() {
+        val limit = smartSessionLimitFor(SubscriptionInfo(membershipTier = "FREE"), null, "TWM")
+        assertEquals(limit, smartSessionLimitFor(null, "FREE", " twm "))
+        assertEquals(SessionTimerMode.Countdown, limit.mode)
+        assertEquals("30m", limit.duration.toString())
+        assertEquals(1800, sessionRemainingSeconds(limit, 0L, 0L))
+        assertEquals(1, sessionRemainingSeconds(limit, 0L, 1_799_000L))
+        assertEquals(0, sessionRemainingSeconds(limit, 0L, 1_800_000L))
+        assertEquals(0, sessionRemainingSeconds(limit, 0L, 1_801_000L))
+        assertEquals(3600, sessionRemainingSeconds(smartSessionLimitFor(null, "FREE", null), 0L, 0L))
     }
 
     @Test
@@ -692,18 +705,18 @@ class StreamResolutionTest {
     }
 
     @Test
-    fun hdrKillSwitchOverridesPlanEligibility() {
+    fun hdrRequiresPaidMembership() {
         val requested = StreamSettings(codec = VideoCodec.H265, hdrEnabled = true)
 
         assertEquals(false, requested.withHdrAllowed(SubscriptionInfo(membershipTier = "FREE"), null).hdrEnabled)
-        assertEquals(false, requested.withHdrAllowed(SubscriptionInfo(membershipTier = "PERFORMANCE"), null).hdrEnabled)
-        assertEquals(false, requested.withHdrAllowed(SubscriptionInfo(membershipTier = "PRIORITY"), null).hdrEnabled)
-        assertEquals(false, requested.withHdrAllowed(SubscriptionInfo(membershipTier = "ULTIMATE"), null).hdrEnabled)
+        assertEquals(true, requested.withHdrAllowed(SubscriptionInfo(membershipTier = "PERFORMANCE"), null).hdrEnabled)
+        assertEquals(true, requested.withHdrAllowed(SubscriptionInfo(membershipTier = "PRIORITY"), null).hdrEnabled)
+        assertEquals(true, requested.withHdrAllowed(SubscriptionInfo(membershipTier = "ULTIMATE"), null).hdrEnabled)
         assertEquals(true, hasHdrStreamingPlan(null, "PERFORMANCE"))
     }
 
     @Test
-    fun handheldHdrTransportIsDisabled() {
+    fun handheldHdrUsesHevcMain10() {
         val adjusted = StreamSettings(
             resolution = "1920x1080",
             fps = 60,
@@ -712,12 +725,12 @@ class StreamResolutionTest {
             hdrEnabled = true,
         ).withAndroidHdrCompatibility(androidTvProfile = false)
 
-        assertEquals(false, adjusted.hdrEnabled)
+        assertEquals(true, adjusted.hdrEnabled)
         assertEquals(ColorQuality.TenBit420, adjusted.colorQuality)
     }
 
     @Test
-    fun androidTvHdrTransportIsDisabledForEveryProfile() {
+    fun androidTvHdrRequiresHevcAndAtMost4k60() {
         val supported = StreamSettings(
             resolution = "3840x2160",
             fps = 60,
@@ -726,7 +739,9 @@ class StreamResolutionTest {
             hdrEnabled = true,
         )
 
-        assertEquals(false, supported.hdrAvailableForAndroid(androidTvProfile = true))
+        assertEquals(true, supported.hdrAvailableForAndroid(androidTvProfile = true))
+        assertEquals(false, supported.copy(browserClientMode = true).hdrAvailableForAndroid(androidTvProfile = true))
+        assertEquals(false, supported.copy(codec = VideoCodec.AV1).hdrAvailableForAndroid(androidTvProfile = true))
         assertEquals(false, supported.copy(fps = 120).hdrAvailableForAndroid(androidTvProfile = true))
         assertEquals(false, supported.copy(resolution = "5120x2880").hdrAvailableForAndroid(androidTvProfile = true))
         assertEquals(false, supported.copy(codec = VideoCodec.H264).hdrAvailableForAndroid(androidTvProfile = true))
@@ -1005,6 +1020,10 @@ class StreamResolutionTest {
         assertEquals(
             "mismatched",
             activeSessionLaunchConflict(listOf(mismatched), launchAppId = 100, settings = settings)?.sessionId,
+        )
+        assertEquals(
+            "mismatched",
+            activeSessionLaunchConflict(listOf(mismatched), launchAppId = null, settings = settings)?.sessionId,
         )
     }
 

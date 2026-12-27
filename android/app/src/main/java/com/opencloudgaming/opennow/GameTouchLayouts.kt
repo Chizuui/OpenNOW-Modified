@@ -19,7 +19,7 @@ data class GameTouchLayouts(
 }
 
 internal fun GameInfo.touchLayoutKey(): String? =
-    gameTrackingKey(this).takeIf(String::isNotBlank)?.let { "gfn:$it" }
+    if (id.startsWith(XBOX_GAME_PREFIX)) id else gameTrackingKey(this).takeIf(String::isNotBlank)?.let { "gfn:$it" }
 
 /** Input routing and the choice of gamepad vs. keyboard stay independent of the layout. */
 internal fun AndroidTouchSettings.withInputPreferencesFrom(input: AndroidTouchSettings): AndroidTouchSettings =
@@ -103,5 +103,5 @@ private fun AppSettings.withGameTouchLayouts(gameKey: String, profile: GameTouch
 
 internal const val MAX_GAME_TOUCH_LAYOUT_NAME_LENGTH = 64
 
-private fun cleanLayoutName(name: String): String =
+internal fun cleanLayoutName(name: String): String =
     name.filterNot(Char::isISOControl).trim().take(MAX_GAME_TOUCH_LAYOUT_NAME_LENGTH)

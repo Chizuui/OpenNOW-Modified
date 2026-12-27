@@ -64,13 +64,11 @@ internal class AndroidStreamRecorder(
     private companion object {
         private const val VIDEO_MIME = MediaFormat.MIMETYPE_VIDEO_AVC
         private const val AUDIO_MIME = MediaFormat.MIMETYPE_AUDIO_AAC
-        private const val DEFAULT_SAMPLE_RATE = 48_000
+        private const val DEFAULT_SAMPLE_RATE = RecordingAudioMixer.SAMPLE_RATE
         private const val DEFAULT_CHANNELS = 2
         private const val DEFAULT_BITS_PER_SAMPLE = 16
-        private const val VIDEO_QUEUE_CAPACITY = 4
         private const val AUDIO_QUEUE_CAPACITY = 64
         private const val AUDIO_INPUTS_PER_TICK = 8
-        private const val AUDIO_GAP_REANCHOR_THRESHOLD_NS = 50_000_000L
         private const val PENDING_SAMPLE_CAPACITY = 128
         private const val FINALIZE_TIMEOUT_NS = 15_000_000_000L
     }
@@ -95,8 +93,7 @@ internal class AndroidStreamRecorder(
         val bytesPerFrame: Int
             get() = (bitsPerSample / 8).coerceAtLeast(1) * channels.coerceAtLeast(1)
 
-        val durationNs: Long
-            get() = (bytes.size / bytesPerFrame).toLong() * 1_000_000_000L / sampleRate.coerceAtLeast(1)
+        fun currentPtsNs() = firstPtsNs + RecordingAudioCadence.durationNs((offset / bytesPerFrame).toLong())
     }
 
     private data class PendingSample(
@@ -106,7 +103,8 @@ internal class AndroidStreamRecorder(
     )
 
     private val inputGate = Any()
-    private val frameQueue = ArrayBlockingQueue<QueuedVideo>(VIDEO_QUEUE_CAPACITY)
+    private val videoCadence = RecordingVideoCadence(fps)
+    private val videoSlot = RecordingVideoSlot<QueuedVideo>()
     private val audioQueue = ArrayBlockingQueue<QueuedAudio>(AUDIO_QUEUE_CAPACITY)
     private val started = AtomicBoolean(false)
     private val stopRequested = AtomicBoolean(false)
@@ -120,7 +118,6 @@ internal class AndroidStreamRecorder(
     private var cameraDrawer: GlRectDrawer? = null
     private var audioMixer: RecordingAudioMixer? = null
     private var stopTimeNs = 0L
-    private val audioDiscontinuityAtNs = AtomicLong(-1L)
     private val reportedAudioQueueOverflow = AtomicBoolean(false)
     @Volatile private var acceptingInput = false
     @Volatile private var workerThread: Thread? = null
@@ -148,11 +145,13 @@ internal class AndroidStreamRecorder(
     private var audioOutputFormat: MediaFormat? = null
     private val pendingVideoSamples = ArrayDeque<PendingSample>()
     private val pendingAudioSamples = ArrayDeque<PendingSample>()
+    private val codecOutputInfo = MediaCodec.BufferInfo()
+    private val pendingSampleInfo = MediaCodec.BufferInfo()
 
     private var videoInputPtsUs = 0L
     private var audioInputPtsUs = 0L
+    private lateinit var audioCadence: RecordingAudioCadence
     private var audioCadenceNextPtsNs: Long? = null
-    private var nextVideoFramePtsNs = 0L
     private var videoWrittenPtsUs = 0L
     private var audioWrittenPtsUs = 0L
     private var timelineOriginNs = 0L
@@ -170,21 +169,17 @@ internal class AndroidStreamRecorder(
         val receivedPtsNs = SystemClock.elapsedRealtimeNanos()
         synchronized(inputGate) {
             if (!acceptingInput) return
-            frame.retain()
-            val queued = QueuedVideo(frame, receivedPtsNs)
-            if (!frameQueue.offer(queued)) {
-                if (!frameQueue.offer(queued)) {
-                    frameQueue.poll()?.let { dropped ->
-                        videoDroppedFrames.incrementAndGet()
-                        dropped.frame.release()
-                    }
-                    if (!frameQueue.offer(queued)) {
-                        videoDroppedFrames.incrementAndGet()
-                        queued.frame.release()
-                    }
-                }
+            val ptsNs = videoCadence.presentationTimeNs(receivedPtsNs) ?: return
+            val accepted = videoSlot.offer {
+                frame.retain()
+                QueuedVideo(frame, ptsNs)
+            }
+            if (!accepted) {
+                videoDroppedFrames.incrementAndGet()
+                return
             }
         }
+        workerThread?.let(LockSupport::unpark)
     }
 
     fun queueMicrophoneAudio(pcm: ByteBuffer, sampleRate: Int, channels: Int) {
@@ -296,19 +291,24 @@ internal class AndroidStreamRecorder(
                         reportedMonoExpansion = true
                         deferNotice("Duplicating mono PCM to stereo for AAC")
                     }
+                    val frames = stereoCopy.size / (DEFAULT_BITS_PER_SAMPLE / 8 * DEFAULT_CHANNELS)
+                    val firstPtsNs = audioCadence.presentationTimeNs(ptsNs, frames)
+                    if (firstPtsNs == null) {
+                        audioDroppedBlocks.incrementAndGet()
+                        return
+                    }
                     val queued = QueuedAudio(
                         stereoCopy,
                         bitsPerSample,
                         sampleRate,
                         DEFAULT_CHANNELS,
-                        ptsNs,
+                        firstPtsNs,
                     )
                     if (!audioQueue.offer(queued)) {
                         if (!audioQueue.offer(queued)) {
                             val dropped = audioQueue.poll()
                             if (dropped != null) {
                                 audioDroppedBlocks.incrementAndGet()
-                                audioDiscontinuityAtNs.set(dropped.firstPtsNs + dropped.durationNs)
                                 if (reportedAudioQueueOverflow.compareAndSet(false, true)) {
                                     deferNotice(
                                         "Audio input fell behind the encoder; dropping old PCM blocks to preserve sync",
@@ -317,7 +317,6 @@ internal class AndroidStreamRecorder(
                             }
                             if (!audioQueue.offer(queued)) {
                                 audioDroppedBlocks.incrementAndGet()
-                                audioDiscontinuityAtNs.set(queued.firstPtsNs + queued.durationNs)
                             }
                         }
                     }
@@ -338,6 +337,7 @@ internal class AndroidStreamRecorder(
         if (!started.compareAndSet(false, true)) return false
         timelineOriginNs = SystemClock.elapsedRealtimeNanos()
         if (includeMicrophone) audioMixer = RecordingAudioMixer(timelineOriginNs)
+        else audioCadence = RecordingAudioCadence(timelineOriginNs)
         synchronized(inputGate) { acceptingInput = true }
         report(StreamRecorderPhase.Starting, null)
         val thread = Thread(::runWorker, "OpenNOW-stream-recorder")
@@ -492,7 +492,6 @@ internal class AndroidStreamRecorder(
             videoDrawer = VideoFrameDrawer()
             glDrawer = StreamSharpnessGlDrawer().also { it.amount = sharpnessAmount.coerceIn(0f, 0.28f) }
             GLES20.glClearColor(0f, 0f, 0f, 1f)
-            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         } catch (error: Throwable) {
             runCatching { encoder.release() }
             throw error
@@ -531,6 +530,7 @@ internal class AndroidStreamRecorder(
         var pendingAudio: QueuedAudio? = null
         var mixedAudioDrained = false
         var finalizeDeadlineNs = Long.MAX_VALUE
+        videoSlot.requestFrame()
 
         while (true) {
             if (inputFailure.get() != null && !stopRequested.get()) stop()
@@ -540,6 +540,21 @@ internal class AndroidStreamRecorder(
                 stopOptionalInputs()
                 finalizeDeadlineNs = System.nanoTime() + FINALIZE_TIMEOUT_NS
                 report(StreamRecorderPhase.Finalizing, null)
+            }
+
+            val queuedFrame = videoSlot.poll()
+            if (queuedFrame != null) {
+                val drawn = try {
+                    drawFrame(queuedFrame.frame)
+                } finally {
+                    queuedFrame.frame.release()
+                }
+                if (drawn) {
+                    val ptsUs = normalizedInputPts(queuedFrame.ptsNs, videoInputPtsUs)
+                    eglBase!!.swapBuffers(ptsUs * 1_000L)
+                    videoInputPtsUs = ptsUs
+                }
+                progress = true
             }
 
             var audioInputsFed = 0
@@ -561,17 +576,7 @@ internal class AndroidStreamRecorder(
                 progress = true
             }
 
-            val queuedFrame = frameQueue.poll()
-            if (queuedFrame != null) {
-                try {
-                    renderFrame(queuedFrame.frame, queuedFrame.ptsNs)
-                } finally {
-                    queuedFrame.frame.release()
-                }
-                progress = true
-            }
-
-            if (finalizing && frameQueue.isEmpty() && !videoInputEos) {
+            if (finalizing && videoSlot.isEmpty() && !videoInputEos) {
                 videoEncoder!!.signalEndOfInputStream()
                 videoInputEos = true
                 progress = true
@@ -584,8 +589,8 @@ internal class AndroidStreamRecorder(
                 progress = true
             }
 
-            if (drainEncoder(audioEncoder!!, isVideo = false)) progress = true
-            if (drainEncoder(videoEncoder!!, isVideo = true)) progress = true
+            if (!audioOutputEos && drainEncoder(audioEncoder!!, isVideo = false)) progress = true
+            if (!videoOutputEos && drainEncoder(videoEncoder!!, isVideo = true)) progress = true
 
             if (
                 finalizing && videoInputEos && audioInputEos && videoOutputEos && audioOutputEos
@@ -595,20 +600,15 @@ internal class AndroidStreamRecorder(
             if (finalizing && System.nanoTime() >= finalizeDeadlineNs) {
                 throw IOException("Timed out waiting for codec EOS")
             }
+            if (queuedFrame != null && !finalizing) videoSlot.requestFrame()
             if (!progress) LockSupport.parkNanos(1_000_000L)
         }
     }
 
-    private fun renderFrame(frame: VideoFrame, receivedPtsNs: Long) {
-        val scheduledPtsNs = nextVideoFramePtsNs
-        if (scheduledPtsNs > 0L && receivedPtsNs + 1_000_000L < scheduledPtsNs) {
-            return
-        }
+    private fun drawFrame(frame: VideoFrame): Boolean {
         val egl = eglBase ?: throw IllegalStateException("EGL recorder surface is unavailable")
         val drawer = videoDrawer ?: throw IllegalStateException("Video drawer is unavailable")
         val gl = glDrawer ?: throw IllegalStateException("GL drawer is unavailable")
-        val ptsUs = normalizedInputPts(receivedPtsNs, videoInputPtsUs)
-        videoInputPtsUs = ptsUs
 
         val sourceWidth = frame.rotatedWidth.coerceAtLeast(1)
         val sourceHeight = frame.rotatedHeight.coerceAtLeast(1)
@@ -619,9 +619,9 @@ internal class AndroidStreamRecorder(
         val viewportY = (height - viewportHeight) / 2
 
         egl.makeCurrent()
-        GLES20.glViewport(0, 0, width, height)
-        GLES20.glClearColor(0f, 0f, 0f, 1f)
-        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        if (viewportWidth != width || viewportHeight != height) {
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        }
         // VideoFrameDrawer applies VideoFrame rotation when the matrix is null. The viewport is
         // based on rotatedWidth/rotatedHeight, so changed resolutions are letterboxed, never
         // cropped or stretched, while the unused encoder surface remains black.
@@ -645,17 +645,13 @@ internal class AndroidStreamRecorder(
                 if (SystemClock.elapsedRealtimeNanos() - timelineOriginNs > 8_000_000_000L) {
                     throw IOException("Camera did not provide a frame")
                 }
-                return // Do not save frames without the camera the user asked to include.
+                return false // Do not save frames without the camera the user asked to include.
             }
         }
-        egl.swapBuffers(ptsUs * 1_000L)
-        val frameIntervalNs = 1_000_000_000L / fps
-        var nextPtsNs = if (scheduledPtsNs == 0L) receivedPtsNs + frameIntervalNs
-        else scheduledPtsNs + frameIntervalNs
-        if (nextPtsNs <= receivedPtsNs) {
-            nextPtsNs += ((receivedPtsNs - nextPtsNs) / frameIntervalNs + 1L) * frameIntervalNs
-        }
-        nextVideoFramePtsNs = nextPtsNs
+        // Submit texture reads before returning the frame to WebRTC. The encoder
+        // surface swap can block, so it runs after the release.
+        GLES20.glFlush()
+        return true
     }
 
     /** Returns true when an input buffer accepted all or part of [packet]. */
@@ -681,32 +677,11 @@ internal class AndroidStreamRecorder(
         val amount = min(remaining, alignedCapacity)
         if (amount <= 0) throw IOException("AAC encoder input buffer has no capacity")
         input.put(packet.bytes, packet.offset, amount)
-        // Derive normal cadence from PCM frame count; re-anchor only when a long arrival gap
-        // signals that old PCM blocks were dropped from an overloaded bounded queue.
-        val expectedPtsNs = audioCadenceNextPtsNs
-        val discontinuityAtNs = audioDiscontinuityAtNs.get()
-        val droppedAudioGap = if (discontinuityAtNs >= 0L && packet.firstPtsNs >= discontinuityAtNs) {
-            audioDiscontinuityAtNs.compareAndSet(discontinuityAtNs, -1L)
-        } else {
-            false
-        }
-        val chunkPtsNs = if (
-            droppedAudioGap || expectedPtsNs == null ||
-                packet.firstPtsNs - expectedPtsNs > AUDIO_GAP_REANCHOR_THRESHOLD_NS
-        ) {
-            packet.firstPtsNs
-        } else {
-            expectedPtsNs
-        }
-        val ptsUs = normalizedInputPts(chunkPtsNs, audioInputPtsUs)
+        val ptsUs = normalizedInputPts(packet.currentPtsNs(), audioInputPtsUs)
         audioInputPtsUs = ptsUs
         codec.queueInputBuffer(inputIndex, 0, amount, ptsUs, 0)
         packet.offset += amount
-        val completeFrames = amount / frameSize
-        if (completeFrames > 0) {
-            audioCadenceNextPtsNs =
-                chunkPtsNs + (completeFrames.toLong() * 1_000_000_000L) / packet.sampleRate
-        }
+        audioCadenceNextPtsNs = packet.currentPtsNs()
         return true
     }
 
@@ -730,7 +705,7 @@ internal class AndroidStreamRecorder(
 
     private fun drainEncoder(codec: MediaCodec, isVideo: Boolean): Boolean {
         var progress = false
-        val info = MediaCodec.BufferInfo()
+        val info = codecOutputInfo
         while (true) {
             val outputIndex = codec.dequeueOutputBuffer(info, 0)
             when {
@@ -748,27 +723,32 @@ internal class AndroidStreamRecorder(
                 outputIndex >= 0 -> {
                     progress = true
                     val flags = info.flags
-                    val isCodecConfig = flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
-                    if (info.size > 0 && !isCodecConfig) {
-                        val outputBuffer = codec.getOutputBuffer(outputIndex)
-                            ?: throw IOException("${if (isVideo) "Video" else "AAC"} output buffer is null")
-                        val data = copyOutput(outputBuffer, info)
-                        val ptsUs = normalizedOutputPts(
-                            info.presentationTimeUs,
-                            isVideo,
-                        )
-                        val sampleFlags = flags and
-                            MediaCodec.BUFFER_FLAG_CODEC_CONFIG.inv() and
-                            MediaCodec.BUFFER_FLAG_END_OF_STREAM.inv()
-                        enqueueSample(
-                            isVideo = isVideo,
-                            sample = PendingSample(data, ptsUs, sampleFlags),
-                        )
+                    try {
+                        if (info.size > 0 && flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
+                            val outputBuffer = codec.getOutputBuffer(outputIndex)
+                                ?: throw IOException("${if (isVideo) "Video" else "AAC"} output buffer is null")
+                            info.presentationTimeUs = normalizedOutputPts(info.presentationTimeUs, isVideo)
+                            info.flags = flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM.inv()
+                            if (muxerStarted) {
+                                // Write before returning the buffer to the codec. Samples that arrive
+                                // before both tracks are ready need to outlive the dequeue.
+                                writeSample(isVideo, outputBuffer, info)
+                            } else {
+                                val pending = if (isVideo) pendingVideoSamples else pendingAudioSamples
+                                if (pending.size >= PENDING_SAMPLE_CAPACITY) {
+                                    throw IOException("Muxer tracks did not become ready before the sample queue filled")
+                                }
+                                pending.addLast(
+                                    PendingSample(copyOutput(outputBuffer, info), info.presentationTimeUs, info.flags),
+                                )
+                            }
+                        }
+                    } finally {
+                        codec.releaseOutputBuffer(outputIndex, false)
                     }
-                    val reachedEos = flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
-                    codec.releaseOutputBuffer(outputIndex, false)
-                    if (reachedEos) {
+                    if (flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
                         if (isVideo) videoOutputEos = true else audioOutputEos = true
+                        return true
                     }
                 }
                 else -> {
@@ -794,18 +774,6 @@ internal class AndroidStreamRecorder(
         return copy
     }
 
-    private fun enqueueSample(isVideo: Boolean, sample: PendingSample) {
-        if (muxerStarted) {
-            writeSample(isVideo, sample)
-            return
-        }
-        val pending = if (isVideo) pendingVideoSamples else pendingAudioSamples
-        if (pending.size >= PENDING_SAMPLE_CAPACITY) {
-            throw IOException("Muxer tracks did not become ready before the sample queue filled")
-        }
-        pending.addLast(sample)
-    }
-
     private fun maybeStartMuxer() {
         if (muxerStarted || videoOutputFormat == null || audioOutputFormat == null) return
         // MediaMuxer itself is deliberately constructed only after both codec output formats are
@@ -817,19 +785,18 @@ internal class AndroidStreamRecorder(
         audioTrack = output.addTrack(audioOutputFormat!!)
         output.start()
         muxerStarted = true
-        while (pendingVideoSamples.isNotEmpty()) writeSample(true, pendingVideoSamples.removeFirst())
-        while (pendingAudioSamples.isNotEmpty()) writeSample(false, pendingAudioSamples.removeFirst())
+        while (pendingVideoSamples.isNotEmpty()) writePendingSample(true, pendingVideoSamples.removeFirst())
+        while (pendingAudioSamples.isNotEmpty()) writePendingSample(false, pendingAudioSamples.removeFirst())
     }
 
-    private fun writeSample(isVideo: Boolean, sample: PendingSample) {
+    private fun writePendingSample(isVideo: Boolean, sample: PendingSample) {
+        pendingSampleInfo.set(0, sample.data.size, sample.ptsUs, sample.flags)
+        writeSample(isVideo, ByteBuffer.wrap(sample.data), pendingSampleInfo)
+    }
+
+    private fun writeSample(isVideo: Boolean, data: ByteBuffer, info: MediaCodec.BufferInfo) {
         val output = muxer ?: throw IOException("MediaMuxer is unavailable")
-        val info = MediaCodec.BufferInfo()
-        info.set(0, sample.data.size, sample.ptsUs, sample.flags)
-        output.writeSampleData(
-            if (isVideo) videoTrack else audioTrack,
-            ByteBuffer.wrap(sample.data),
-            info,
-        )
+        output.writeSampleData(if (isVideo) videoTrack else audioTrack, data, info)
     }
 
     private fun normalizedInputPts(rawNs: Long, previousUs: Long): Long {
@@ -867,10 +834,7 @@ internal class AndroidStreamRecorder(
         stopOptionalInputs()
         cameraCapture?.close()
         cameraCapture = null
-        while (true) {
-            val queued = frameQueue.poll() ?: break
-            queued.frame.release()
-        }
+        videoSlot.poll()?.frame?.release()
         audioQueue.clear()
         pendingVideoSamples.clear()
         pendingAudioSamples.clear()

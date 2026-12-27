@@ -112,6 +112,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.delay
 import kotlin.math.min
+import com.opencloudgaming.opennow.ui.controls.AnimatedCount
 import com.opencloudgaming.opennow.ui.controls.ControlActionRow
 import com.opencloudgaming.opennow.ui.controls.ControlNavigationRow
 import com.opencloudgaming.opennow.ui.controls.ControlRowStyle
@@ -688,7 +689,7 @@ private fun StreamGuidePoint(number: Int, body: String) {
     }
 }
 
-private enum class StreamControlsPage {
+internal enum class StreamControlsPage {
     Main,
     StatusBar,
     TouchControls,
@@ -723,11 +724,9 @@ private fun ControlBitrateLiveHint(
                     fontWeight = FontWeight.Bold,
                 )
             }
-            Text(
-                stringResource(R.string.stream_panel_bitrate_live_summary, liveBitrateMbps),
-                color = TextMuted,
-                style = MaterialTheme.typography.labelSmall,
-            )
+            AnimatedCount(liveBitrateMbps, TextMuted, MaterialTheme.typography.labelSmall) { mbps ->
+                stringResource(R.string.stream_panel_bitrate_live_summary, mbps)
+            }
         }
         Text(
             stringResource(R.string.stream_panel_bitrate_next_session_hint),
@@ -814,71 +813,12 @@ internal fun StreamControlsPanel(
     gameLayouts: (@Composable () -> Unit)? = null,
     onClose: () -> Unit,
 ) {
-    val doneFocusRequester = remember { FocusRequester() }
-    val focusManager = LocalFocusManager.current
     var page by remember { mutableStateOf(StreamControlsPage.Main) }
-    val compactHeight = LocalConfiguration.current.screenHeightDp < 480
-    var expandedPanel by rememberSaveable { mutableStateOf(false) }
     var advancedControlsVisible by rememberSaveable { mutableStateOf(false) }
-    val activity = LocalContext.current as? MainActivity
-    DisposableEffect(activity, expandedPanel) {
-        activity?.setStreamPanelExpanded(expandedPanel)
-        onDispose { activity?.setStreamPanelExpanded(false) }
-    }
-    val reduceMotion = LocalReduceMotion.current
-    BackHandler(enabled = page != StreamControlsPage.Main) {
-        page = StreamControlsPage.Main
-    }
-    LaunchedEffect(page) {
-        delay(120)
-        runCatching { doneFocusRequester.requestFocus() }
-    }
-    Surface(
-        modifier = Modifier
-            .then(if (expandedPanel) Modifier.fillMaxSize() else Modifier.padding(if (compactHeight) 6.dp else 14.dp).fillMaxWidth(0.96f).fillMaxHeight(if (compactHeight) 0.96f else 0.88f))
-            .streamTouchPassthrough(PASSTHROUGH_ID_PANEL),
-        shape = RoundedCornerShape(if (expandedPanel) 0.dp else OpenNowRadius.lg + 2.dp),
-        color = if (expandedPanel) MaterialTheme.colorScheme.background else OpenNowPalette.PanelOverVideo,
-        contentColor = if (expandedPanel) MaterialTheme.colorScheme.onBackground else TextPrimary,
-        border = if (expandedPanel) null else BorderStroke(1.dp, OpenNowPalette.PanelHairline),
-        tonalElevation = if (expandedPanel) 0.dp else 6.dp,
-    ) {
-        // The expanded panel is a full app screen. Keep controller focus available in both styles.
-        CompositionLocalProvider(
-            LocalControlRowStyle provides if (expandedPanel) {
-                ControlRowStyle.settings().copy(focusable = true, showFocusRing = true)
-            } else {
-                ControlRowStyle.stream().let { style ->
-                    if (compactHeight) style.copy(verticalPadding = 6.dp, horizontalPadding = 12.dp) else style
-                }
-            },
-            LocalControlSectionStyle provides if (expandedPanel) ControlSectionStyle.settings() else ControlSectionStyle.stream(),
-        ) {
-        Column(
-            Modifier.fillMaxSize().then(
-                if (expandedPanel) Modifier.windowInsetsPadding(WindowInsets.safeDrawing) else Modifier,
-            ),
-        ) {
-        // The header stays outside the scrolling area so every focused sub-page keeps navigation
-        // and session actions visible while its settings scroll independently.
-        if (page != StreamControlsPage.TouchControls) StreamPanelHeader(
-            page = page,
-            gameTitle = gameTitle,
-            status = status,
-            highlightDone = highlightDone,
-            focusRequester = doneFocusRequester,
-            onBack = { page = StreamControlsPage.Main },
-            expandedPanel = expandedPanel,
-            onExpandToggle = { expandedPanel = !expandedPanel },
-            onClose = onClose,
-            onButtonTone = onButtonTone,
-        )
-        AnimatedContent(
-            targetState = page,
-            transitionSpec = { streamPanelPageTransition(initialState, targetState, reduceMotion) },
-            label = "stream-controls-page",
-        ) { currentPage ->
-        if (currentPage == StreamControlsPage.TouchControls) {
+    StreamPanelFrame(
+        gameTitle, status, page, onBack = { page = StreamControlsPage.Main },
+        onClose = onClose, onButtonTone = onButtonTone, highlightDone = highlightDone,
+        touchPage = { expandedPanel, onExpandToggle ->
             OnScreenControlsSettings(
                 touch = touchSettings,
                 stream = settings.stream,
@@ -900,7 +840,7 @@ internal fun StreamControlsPanel(
                     onClose()
                 },
                 headerActions = {
-                    androidx.compose.material3.IconButton(onClick = { expandedPanel = !expandedPanel }) {
+                    androidx.compose.material3.IconButton(onClick = onExpandToggle) {
                         Icon(
                             if (expandedPanel) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
                             stringResource(if (expandedPanel) R.string.stream_panel_collapse else R.string.stream_panel_expand),
@@ -916,14 +856,8 @@ internal fun StreamControlsPanel(
                 },
                 notice = { if (builtInGameTouchSupported) BuiltInGameTouchNotice(usingBuiltInTouch = nativeTouchActive) },
             )
-        } else {
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .onPreviewKeyEvent { handleVerticalDpadFocusMove(it, focusManager) },
-            contentPadding = PaddingValues(if (compactHeight) 8.dp else 12.dp),
-            verticalArrangement = Arrangement.spacedBy(if (compactHeight) 8.dp else 12.dp),
-        ) {
+        },
+    ) { currentPage, compactHeight ->
             when (currentPage) {
                 StreamControlsPage.StatusBar -> statusBarPageItems(
                     settings = settings,
@@ -1002,15 +936,7 @@ internal fun StreamControlsPanel(
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = TextPrimary),
                             modifier = Modifier.weight(1f),
                         ) { Text(stringResource(R.string.stream_panel_keyboard), maxLines = 1) }
-                        OutlinedButton(
-                            onClick = { onButtonTone(); onExit() },
-                            modifier = Modifier.weight(1f),
-                            border = BorderStroke(1.dp, OpenNowPalette.AccentSwitchRed),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = OpenNowPalette.AccentSwitchRed.copy(alpha = 0.10f),
-                                contentColor = OpenNowPalette.AccentSwitchRed,
-                            ),
-                        ) { Text(stringResource(R.string.stream_panel_exit), maxLines = 1) }
+                        StreamExitButton(Modifier.weight(1f)) { onButtonTone(); onExit() }
                     }
                 }
             }
@@ -1274,6 +1200,105 @@ internal fun StreamControlsPanel(
             }
                 } // StreamControlsPage.Main
             } // when (currentPage)
+    }
+}
+
+@Composable
+internal fun StreamExitButton(modifier: Modifier, onExit: () -> Unit) {
+    OutlinedButton(
+        onClick = onExit,
+        modifier = modifier,
+        border = BorderStroke(1.dp, OpenNowPalette.AccentSwitchRed),
+        colors = ButtonDefaults.outlinedButtonColors(
+            containerColor = OpenNowPalette.AccentSwitchRed.copy(alpha = 0.10f),
+            contentColor = OpenNowPalette.AccentSwitchRed,
+        ),
+    ) { Text(stringResource(R.string.stream_panel_exit), maxLines = 1) }
+}
+
+@Composable
+internal fun StreamPanelFrame(
+    gameTitle: String,
+    status: String?,
+    page: StreamControlsPage,
+    onBack: () -> Unit,
+    onClose: () -> Unit,
+    onButtonTone: () -> Unit,
+    highlightDone: Boolean = false,
+    touchPage: (@Composable (expanded: Boolean, toggle: () -> Unit) -> Unit)? = null,
+    items: LazyListScope.(StreamControlsPage, Boolean) -> Unit,
+) {
+    val doneFocusRequester = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
+    val compactHeight = LocalConfiguration.current.screenHeightDp < 480
+    var expandedPanel by rememberSaveable { mutableStateOf(false) }
+    val activity = LocalContext.current as? MainActivity
+    DisposableEffect(activity, expandedPanel) {
+        activity?.setStreamPanelExpanded(expandedPanel)
+        onDispose { activity?.setStreamPanelExpanded(false) }
+    }
+    val reduceMotion = LocalReduceMotion.current
+    BackHandler(enabled = page != StreamControlsPage.Main, onBack = onBack)
+    LaunchedEffect(page) {
+        delay(120)
+        runCatching { doneFocusRequester.requestFocus() }
+    }
+    Surface(
+        modifier = Modifier
+            .then(if (expandedPanel) Modifier.fillMaxSize() else Modifier.padding(if (compactHeight) 6.dp else 14.dp).fillMaxWidth(0.96f).fillMaxHeight(if (compactHeight) 0.96f else 0.88f))
+            .streamTouchPassthrough(PASSTHROUGH_ID_PANEL),
+        shape = RoundedCornerShape(if (expandedPanel) 0.dp else OpenNowRadius.lg + 2.dp),
+        color = if (expandedPanel) MaterialTheme.colorScheme.background else OpenNowPalette.PanelOverVideo,
+        contentColor = if (expandedPanel) MaterialTheme.colorScheme.onBackground else TextPrimary,
+        border = if (expandedPanel) null else BorderStroke(1.dp, OpenNowPalette.PanelHairline),
+        tonalElevation = if (expandedPanel) 0.dp else 6.dp,
+    ) {
+        // The expanded panel is a full app screen. Keep controller focus available in both styles.
+        CompositionLocalProvider(
+            LocalControlRowStyle provides if (expandedPanel) {
+                ControlRowStyle.settings().copy(focusable = true, showFocusRing = true)
+            } else {
+                ControlRowStyle.stream().let { style ->
+                    if (compactHeight) style.copy(verticalPadding = 6.dp, horizontalPadding = 12.dp) else style
+                }
+            },
+            LocalControlSectionStyle provides if (expandedPanel) ControlSectionStyle.settings() else ControlSectionStyle.stream(),
+        ) {
+        Column(
+            Modifier.fillMaxSize().then(
+                if (expandedPanel) Modifier.windowInsetsPadding(WindowInsets.safeDrawing) else Modifier,
+            ),
+        ) {
+        // The header stays outside the scrolling area so every focused sub-page keeps navigation
+        // and session actions visible while its settings scroll independently.
+        if (page != StreamControlsPage.TouchControls || touchPage == null) StreamPanelHeader(
+            page = page,
+            gameTitle = gameTitle,
+            status = status,
+            highlightDone = highlightDone,
+            focusRequester = doneFocusRequester,
+            onBack = onBack,
+            expandedPanel = expandedPanel,
+            onExpandToggle = { expandedPanel = !expandedPanel },
+            onClose = onClose,
+            onButtonTone = onButtonTone,
+        )
+        AnimatedContent(
+            targetState = page,
+            transitionSpec = { streamPanelPageTransition(initialState, targetState, reduceMotion) },
+            label = "stream-controls-page",
+        ) { currentPage ->
+        if (currentPage == StreamControlsPage.TouchControls && touchPage != null) {
+            touchPage(expandedPanel) { expandedPanel = !expandedPanel }
+        } else {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .onPreviewKeyEvent { handleVerticalDpadFocusMove(it, focusManager) },
+            contentPadding = PaddingValues(if (compactHeight) 8.dp else 12.dp),
+            verticalArrangement = Arrangement.spacedBy(if (compactHeight) 8.dp else 12.dp),
+        ) {
+            items(currentPage, compactHeight)
         }
         } // Non-touch page
         } // AnimatedContent
@@ -2656,7 +2681,7 @@ private fun LazyListScope.mouseModePageItems(
 
 
 @OptIn(ExperimentalLayoutApi::class)
-private fun LazyListScope.statusBarPageItems(
+internal fun LazyListScope.statusBarPageItems(
     settings: AppSettings,
     statsVisible: Boolean,
     statusBarDragging: Boolean,
@@ -2669,6 +2694,7 @@ private fun LazyListScope.statusBarPageItems(
     onStatsBackgroundEnabledChange: (Boolean) -> Unit,
     onStatsBackgroundOpacityChange: (Float) -> Unit,
     onButtonTone: () -> Unit,
+    availableItems: List<StreamStatusItem> = StreamStatusItem.entries,
 ) {
     item {
         ControlSwitchRow(
@@ -2694,6 +2720,7 @@ private fun LazyListScope.statusBarPageItems(
             )
             ControlActionRow(
                 label = stringResource(R.string.stream_statusbar_position),
+                enabled = !settings.overlay.locked,
                 actionLabel = if (settings.streamStatsCustomX != null) stringResource(R.string.stream_statusbar_custom_position)
                     else settings.streamStatsPosition.label,
                 onClick = {
@@ -2706,7 +2733,7 @@ private fun LazyListScope.statusBarPageItems(
     }
     item {
         Text(
-            stringResource(R.string.stream_statusbar_drag_hint),
+            stringResource(if (settings.overlay.locked) R.string.overlay_locked_hint else R.string.stream_statusbar_drag_hint),
             color = TextMuted,
             style = MaterialTheme.typography.bodySmall,
             modifier = Modifier.padding(horizontal = 8.dp),
@@ -2721,7 +2748,7 @@ private fun LazyListScope.statusBarPageItems(
                 onStatusBarDraggingToggle()
             },
             value = onOffLabel(statusBarDragging),
-            enabled = statsVisible && StreamStatusItem.entries.any {
+            enabled = !settings.overlay.locked && statsVisible && availableItems.any {
                 it.enabledIn(settings) && (it != StreamStatusItem.TouchControls || touchControlsVisible)
             },
         )
@@ -2779,7 +2806,7 @@ private fun LazyListScope.statusBarPageItems(
                 horizontalArrangement = Arrangement.spacedBy(gap),
                 verticalArrangement = Arrangement.spacedBy(gap),
             ) {
-                StreamStatusItem.entries.forEach { item ->
+                availableItems.forEach { item ->
                     ControlSwitchRow(
                         label = stringResource(item.labelRes),
                         checked = item.enabledIn(settings),
@@ -2793,6 +2820,15 @@ private fun LazyListScope.statusBarPageItems(
                     )
                 }
             }
+        }
+    }
+    if (StreamStatusItem.DlssFrameGeneration in availableItems && settings.streamStatsMetrics.hasDlss) {
+        item {
+            Text(
+                stringResource(R.string.stream_stats_dlss_hint),
+                color = TextMuted,
+                style = MaterialTheme.typography.bodySmall,
+            )
         }
     }
     if (settings.streamStatsMetrics.wifiSsid) {
@@ -2827,7 +2863,7 @@ internal fun onOffLabel(enabled: Boolean): String =
 private const val SHARPENING_SLIDER_STEP = 0.05f
 
 @Composable
-private fun StreamAudioRow(audioMuted: Boolean, onToggle: () -> Unit) {
+internal fun StreamAudioRow(audioMuted: Boolean, onToggle: () -> Unit) {
     ControlSwitchRow(
         label = stringResource(R.string.stream_panel_audio),
         checked = !audioMuted,
@@ -2839,7 +2875,7 @@ private fun StreamAudioRow(audioMuted: Boolean, onToggle: () -> Unit) {
 }
 
 @Composable
-private fun StreamStatusBarRow(settings: AppSettings, statsVisible: Boolean, onOpen: () -> Unit) {
+internal fun StreamStatusBarRow(settings: AppSettings, statsVisible: Boolean, onOpen: () -> Unit) {
     ControlNavigationRow(
         label = stringResource(R.string.stream_panel_status_bar),
         onClick = {

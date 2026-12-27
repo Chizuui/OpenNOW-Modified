@@ -12,13 +12,24 @@ Open it from Android Studio with **File > Open > `OpenNOW/android`**. Android St
 
 Release and debug builds include `arm64-v8a`, `armeabi-v7a`, and `x86_64`. The `armeabi-v7a` slice supports 32-bit ARM phones and 32-bit Android TV firmware. OpenNOW recommends 720p/30 FPS/12 Mbps for 32-bit processes and memory-constrained TVs, and warns when a custom profile exceeds that recommendation without overriding the user's selection.
 
-## Boosteroid in APK builds
+## Cloud services in APK builds
 
-OpenNOW uses the same Store, Library, and Settings for both services. To add or switch an
-account, open **Settings → Accounts**. The sign-in screen also offers both services on direct
-APKs. Boosteroid uses a blue-purple cloud and has separate credentials, catalog and sessions.
+Direct APKs offer GeForce NOW, Boosteroid and Xbox Cloud Gaming in the same Store, Library
+and Settings screens. Sign in to GeForce NOW first, then use **Settings → Accounts → Add account**
+to connect Boosteroid or Xbox Cloud Gaming. Each service
+keeps separate credentials, catalog and streaming sessions.
 
-Google Play bundles omit the Boosteroid provider code.
+Select **Xbox** and enter the displayed code on Microsoft's device sign-in page. OpenNOW
+stores a refresh token encrypted with Android Keystore. The Store uses the signed-in Xbox
+cloud catalog. Library includes recent games, entitled titles and local selections. Adding or removing games
+changes only this device's Library. A physical controller or OpenNOW touch gamepad can be used
+during play. Back opens the stream menu. Xbox eligibility and availability are determined by
+Microsoft. This unofficial client is unaffiliated with Microsoft.
+
+The Xbox transport adapts [open-xCloud](https://github.com/DarkevilPT/open-xCloud).
+See [license notices](app/src/sideload/assets/licenses/open-xCloud-NOTICE.txt).
+
+Google Play bundles omit both additional provider implementations.
 For custom bundle tasks, pass `-Pdistribution=play-store`.
 
 ## Ads and appearance customization
@@ -35,6 +46,12 @@ Configure the app's consent messages in AdMob's **Privacy & messaging** before s
 Catalog ads prefetch and can appear while users scroll. The Store and Library can show ads while a
 queue is minimized, unless NVIDIA requires a sponsor ad. Catalog ads pause during rig setup,
 connection, and gameplay.
+
+The diagnostic export includes `parser.adDelivery` counters since process start. Check `setup` for
+consent or initialization failures and each placement for load and impression callbacks. `NoFill`
+means the SDK reported no inventory. `Deferred` means the app skipped dispatch after building the
+loader. `Request` counts app-initiated attempts only, so automatic banner refreshes can produce
+additional callbacks. A loaded ad may go unseen if the user leaves or never reaches its row.
 
 On phones and tablets, one completed opt-in **Colours** rewarded ad unlocks colours and
 backgrounds for that installation in Settings and first-run setup. The unlock and the startup
@@ -69,6 +86,8 @@ APK and debug builds check `https://api.printedwaste.com/releases/opennow/latest
 ## Localization
 
 Android translations live in `app/src/main/res/values-*/strings.xml`. The default English resources also include the Android sections of `../locales/en.json`, generated during the build; localized overrides for those keys belong in the Android XML files. Crowdin manages the separate desktop translations in `../locales/*.json`.
+
+For translators, use **`translations/strings.xml`**, the complete English Android source (including the generated keys missing from `app/src/main/res/values/strings.xml`). Refresh it with `python3 scripts/export_translation_source.py` whenever either English source changes; `python3 scripts/export_translation_source.py --check` detects a stale export. This file is outside `app/src/main/res` to avoid duplicate resources at build time. Put translated strings in the appropriate `values-*/strings.xml`, not in this English export; absent translations fall back to English until reviewed.
 
 Run `python3 scripts/check_translations.py` from this folder to check every supported language for missing strings and plurals, duplicate keys, empty values, and mismatched format arguments. Also run `npm --prefix ../opennow-stable run locales:check` and `./gradlew :app:processDebugResources` after translation changes.
 

@@ -1,6 +1,7 @@
 package com.opencloudgaming.opennow
 
 import android.Manifest
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,6 +23,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -136,25 +140,10 @@ internal fun AppDataSettingsPanel(viewModel: OpenNowViewModel) {
             color = SettingsTextMuted,
             style = MaterialTheme.typography.bodySmall,
         )
-        if (LocalSpaceUiPresentation.current) {
-            SettingsActionButton(stringResource(R.string.settings_clear_cache), { clearCacheConfirmOpen = true }, Modifier.fillMaxWidth())
-            SettingsActionButton(stringResource(R.string.settings_reset_tutorial), viewModel::resetStreamTutorial, Modifier.fillMaxWidth())
-            SettingsActionButton(stringResource(R.string.settings_reset_settings), { resetSettingsConfirmOpen = true }, Modifier.fillMaxWidth())
-        } else {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                OutlinedButton(onClick = { clearCacheConfirmOpen = true }, modifier = Modifier.weight(1f)) {
-                    Text(stringResource(R.string.settings_clear_cache), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                OutlinedButton(onClick = viewModel::resetStreamTutorial, modifier = Modifier.weight(1f)) {
-                    Text(stringResource(R.string.settings_reset_tutorial), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
-            OutlinedButton(onClick = { resetSettingsConfirmOpen = true }, modifier = Modifier.fillMaxWidth()) {
-                Text(stringResource(R.string.settings_reset_settings), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-        }
-        }
+        SettingsActionButton(stringResource(R.string.settings_clear_cache), { clearCacheConfirmOpen = true }, Modifier.fillMaxWidth())
+        SettingsActionButton(stringResource(R.string.settings_reset_tutorial), viewModel::resetStreamTutorial, Modifier.fillMaxWidth())
+        SettingsActionButton(stringResource(R.string.settings_reset_settings), { resetSettingsConfirmOpen = true },
+            Modifier.fillMaxWidth(), destructive = true)
     }
 }
 
@@ -435,7 +424,7 @@ private fun formatCurrentUpdateVersion(update: AndroidUpdateState): String =
         "build ${update.currentVersionCode}",
     ).joinToString(" ")
 
-private fun updateStatusTitle(update: AndroidUpdateState): String =
+internal fun updateStatusTitle(update: AndroidUpdateState): String =
     when (update.status) {
         AndroidUpdateStatus.Available -> "Update available"
         AndroidUpdateStatus.Downloading -> "Downloading update"
@@ -738,7 +727,7 @@ internal fun AccountSettingsPanel(
     searchMode: Boolean = false,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (!searchMode && !state.boosteroid.active) {
+        if (!searchMode && !state.partner.active) {
             ControlNavigationRow(
                 label = stringResource(R.string.tv_pair_settings_title),
                 value = state.localTvConnector.connectedTvName?.let {
@@ -754,13 +743,11 @@ internal fun AccountSettingsPanel(
 @Composable
 private fun AccountServicesSettingsPanel(state: OpenNowUiState, viewModel: OpenNowViewModel) {
     val currentAccount = state.activeCloudAccount
-    val accountActionsEnabled = !state.isAndroidUpdateCheckBlockedByStream() &&
-        !state.boosteroid.signingIn && state.deviceLoginPrompt == null && state.launchPhase.isBlank()
+    val accountActionsEnabled = state.accountActionsEnabled
     val context = LocalContext.current
     var addAccountPromptOpen by remember { mutableStateOf(false) }
-    val addAccountProviders = remember(state.providers, state.selectedProvider) {
-        accountProviderOptions(state.providers, state.selectedProvider) +
-            if (BOOSTEROID_AVAILABLE) listOf(boosteroidLoginProvider) else emptyList()
+    val addAccountProviders = remember(state.providers, state.selectedProvider, state.savedAccounts, state.authSession) {
+        state.addAccountProviderOptions()
     }
     if (addAccountPromptOpen) {
         AddAccountProviderDialog(
@@ -778,10 +765,9 @@ private fun AccountServicesSettingsPanel(state: OpenNowUiState, viewModel: OpenN
         )
     }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        state.savedAccounts.ifEmpty {
-            listOfNotNull(currentAccount)
-        }.forEach { account ->
-            val selected = account.userId == currentAccount?.userId && account.providerCode == currentAccount.providerCode
+        val accounts = state.cloudAccounts
+        accounts.forEachIndexed { index, account ->
+            val selected = account.matchesAccount(currentAccount)
             val membershipTier = if (selected) {
                 state.subscriptionInfo?.membershipTier?.takeIf { it.isNotBlank() }
                     ?: currentAccount?.membershipTier?.takeIf { it.isNotBlank() }
@@ -791,18 +777,20 @@ private fun AccountServicesSettingsPanel(state: OpenNowUiState, viewModel: OpenN
             }
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.76f),
+                shape = groupedRowShape(index, accounts.lastIndex),
+                color = if (selected) accentSurface() else SettingsPanelAlt,
             ) {
                 Row(
                     Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    CloudAccountIcon(account, 40.dp, animate = false)
                     Column(Modifier.weight(1f)) {
-                        Text(account.displayName.ifBlank { "NVIDIA Account" }, color = SettingsText, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(account.displayName.ifBlank { "NVIDIA Account" }, style = MaterialTheme.typography.titleMedium, color = SettingsText, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
-                            listOfNotNull(account.email?.takeIf { it.isNotBlank() }, account.providerCode, membershipTier).joinToString(" - "),
+                            if (account.providerCode == XBOX_PROVIDER_CODE) xboxLoginProvider.displayName
+                            else listOfNotNull(account.email?.takeIf { it.isNotBlank() }, account.providerCode, membershipTier).joinToString(" - "),
                             color = SettingsTextMuted,
                             style = MaterialTheme.typography.bodySmall,
                             maxLines = 1,
@@ -810,7 +798,11 @@ private fun AccountServicesSettingsPanel(state: OpenNowUiState, viewModel: OpenN
                         )
                     }
                     if (selected) {
-                        Text(stringResource(R.string.common_active), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                        ActiveAccountBadge(
+                            boosteroidActive = state.partner.active,
+                            enabled = accountActionsEnabled,
+                            onSwitch = viewModel::signInToBoosteroid,
+                        )
                     } else {
                         OutlinedButton(onClick = { viewModel.switchCloudAccount(account) }, enabled = accountActionsEnabled, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)) {
                             Text(stringResource(R.string.account_switch))
@@ -839,18 +831,22 @@ private fun AccountServicesSettingsPanel(state: OpenNowUiState, viewModel: OpenN
             OutlinedButton(onClick = viewModel::signOutCloudAccount, enabled = accountActionsEnabled, modifier = Modifier.weight(1f)) { Text(stringResource(R.string.account_sign_out)) }
         }
         OutlinedButton(onClick = viewModel::signOutAllCloudAccounts, enabled = accountActionsEnabled, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.account_sign_out_all)) }
-        if (state.boosteroid.active) {
+        if (state.xboxActive) {
+            XboxRegionRows(state.partner.xboxRouting, accountActionsEnabled && !state.partner.loading, viewModel::selectXboxRouting)
+            ControlActionRow(xboxLoginProvider.displayName, actionLabel = stringResource(R.string.boosteroid_library_sync),
+                onClick = { viewModel.syncPartnerLibrary("xbox") })
+        } else if (state.partner.active) {
             listOf("steam" to "Steam", "epic" to "Epic Games", "battle-net" to "Battle.net").forEach { (platform, label) ->
                 ControlActionRow(
                     label = label,
                     actionLabel = stringResource(R.string.boosteroid_library_sync),
-                    onClick = { viewModel.syncBoosteroidLibrary(platform) },
+                    onClick = { viewModel.syncPartnerLibrary(platform) },
                 )
             }
         } else {
             AccountPlayTimeStatsPanel(
                 subscriptionInfo = state.subscriptionInfo,
-                fallbackMembershipTier = state.authSession?.user?.membershipTier,
+                authSession = state.authSession,
             )
             StorageAddonPanel(
                 storageAddon = state.subscriptionInfo?.storageAddon,
@@ -880,6 +876,35 @@ private fun AccountServicesSettingsPanel(state: OpenNowUiState, viewModel: OpenN
                         Toast.makeText(context, context.getString(R.string.error_no_browser), Toast.LENGTH_SHORT).show()
                     }
                 },
+            )
+        }
+    }
+}
+
+/** The shortcut only lasts while the active account is on screen. */
+@Composable
+internal fun ActiveAccountBadge(boosteroidActive: Boolean, enabled: Boolean, onSwitch: () -> Unit) {
+    val allowShortcut = BOOSTEROID_AVAILABLE && !boosteroidActive
+    val taps = remember(allowShortcut) { RapidTapTracker(requiredTapCount = 3, windowMs = 1_500L) }
+    var revealed by remember(allowShortcut) { mutableStateOf(false) }
+    if (revealed && allowShortcut) {
+        IconButton(onClick = onSwitch, enabled = enabled) {
+            OpenNowAppIcon(size = 40.dp, boosteroid = true, description = stringResource(R.string.boosteroid_name))
+        }
+    } else {
+        Box(
+            if (!allowShortcut) Modifier else Modifier
+                .heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .clickable(enabled = enabled) { revealed = taps.recordTap(SystemClock.elapsedRealtime()) }
+                .padding(horizontal = 8.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                stringResource(R.string.common_active),
+                color = MaterialTheme.colorScheme.primary,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
             )
         }
     }
@@ -1005,8 +1030,9 @@ private fun ProviderChoiceRow(displayName: String, code: String, selected: Boole
 }
 
 @Composable
-private fun AccountPlayTimeStatsPanel(subscriptionInfo: SubscriptionInfo?, fallbackMembershipTier: String?) {
-    val sessionLimit = smartSessionLimitFor(subscriptionInfo, fallbackMembershipTier)
+private fun AccountPlayTimeStatsPanel(subscriptionInfo: SubscriptionInfo?, authSession: AuthSession?) {
+    val fallbackMembershipTier = authSession?.user?.membershipTier
+    val sessionLimit = smartSessionLimitFor(subscriptionInfo, fallbackMembershipTier, authSession?.provider?.code)
     val monthlyLimit = monthlyHourLimitFor(subscriptionInfo, fallbackMembershipTier)
     val monthlyRemaining = monthlyHoursRemainingFor(subscriptionInfo, fallbackMembershipTier)
     val usedHours = subscriptionInfo?.usedHours?.takeIf { it > 0.0 }
@@ -1018,15 +1044,15 @@ private fun AccountPlayTimeStatsPanel(subscriptionInfo: SubscriptionInfo?, fallb
     val freePlan = sessionLimit.mode == SessionTimerMode.Countdown
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.76f),
+        shape = RoundedCornerShape(24.dp),
+        color = SettingsPanelAlt,
     ) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(stringResource(R.string.account_play_time_stats), color = SettingsText, fontWeight = FontWeight.SemiBold)
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(stringResource(R.string.account_play_time_stats), style = MaterialTheme.typography.titleMedium, color = SettingsText, fontWeight = FontWeight.SemiBold)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 UsageMetricTile(
                     label = "Session",
-                    value = "${sessionLimit.limitHours}h",
+                    value = sessionLimit.duration.toString(),
                     detail = when (sessionLimit.mode) {
                         SessionTimerMode.Countdown -> "countdown"
                         SessionTimerMode.Stopwatch -> "stopwatch"
@@ -1099,12 +1125,12 @@ private fun AccountPlayTimeStatsPanel(subscriptionInfo: SubscriptionInfo?, fallb
 private fun UsageMetricTile(label: String, value: String, detail: String, modifier: Modifier = Modifier) {
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.52f),
+        shape = RoundedCornerShape(18.dp),
+        color = accentSurface(),
     ) {
         Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(label, color = SettingsTextMuted, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(value, color = SettingsText, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(value, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(detail, color = SettingsTextMuted, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
@@ -1180,11 +1206,11 @@ private fun accountUpdateSubtitle(update: AndroidUpdateState): String =
 private fun StorageAddonPanel(storageAddon: StorageAddon?, openExternal: (String) -> Unit) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.76f),
+        shape = RoundedCornerShape(24.dp),
+        color = SettingsPanelAlt,
     ) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(stringResource(R.string.account_cloud_storage), color = SettingsText, fontWeight = FontWeight.SemiBold)
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(stringResource(R.string.account_cloud_storage), style = MaterialTheme.typography.titleMedium, color = SettingsText, fontWeight = FontWeight.SemiBold)
             if (storageAddon == null) {
                 Text(stringResource(R.string.settings_no_storage_addon), color = SettingsTextMuted, style = MaterialTheme.typography.bodySmall)
                 OutlinedButton(onClick = { openExternal(GFN_ADD_STORAGE_URL) }, modifier = Modifier.fillMaxWidth()) {
@@ -1300,12 +1326,12 @@ private fun AccountConnectorsPanel(
     }
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.76f),
+        shape = RoundedCornerShape(24.dp),
+        color = SettingsPanelAlt,
     ) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(stringResource(R.string.settings_store_connections), color = SettingsText, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                Text(stringResource(R.string.settings_store_connections), style = MaterialTheme.typography.titleMedium, color = SettingsText, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                 if (!controllerNavigationEnabled) {
                     TextButton(onClick = onRefresh, enabled = !loading) {
                         Text(if (loading) "Refreshing..." else "Refresh")
@@ -1408,10 +1434,14 @@ private fun AuthSession.toSavedAccount(): SavedAccount =
         providerCode = provider.code,
     )
 
-private fun accountProviderOptions(providers: List<LoginProvider>, selectedProvider: LoginProvider): List<LoginProvider> =
-    (providers + selectedProvider)
-        .distinctBy { it.providerIdentityKey() }
-        .ifEmpty { listOf(selectedProvider) }
+internal fun OpenNowUiState.addAccountProviderOptions(): List<LoginProvider> {
+    val geforceProviders = (providers + selectedProvider).distinctBy { it.providerIdentityKey() }
+    if (!BOOSTEROID_AVAILABLE) return geforceProviders
+    // Partner presentations hide authSession, but retain the saved GeForce NOW accounts.
+    val hasGeForce = authSession != null || savedAccounts.any { it.brand == CloudBrand.GeForce }
+    return if (hasGeForce) geforceProviders + listOf(boosteroidLoginProvider, xboxLoginProvider)
+        else geforceProviders + boosteroidLoginProvider
+}
 
 private fun List<LoginProvider>.preferredProvider(provider: LoginProvider): LoginProvider =
     firstOrNull { it.sameProvider(provider) }
@@ -1606,16 +1636,14 @@ private fun CodecCapabilityRow(capability: CodecCapability) {
 private fun yesNo(value: Boolean): String = if (value) "yes" else "no"
 
 internal val StreamStatsStyle.label: String
-    get() = when (this) {
-        StreamStatsStyle.Compact -> "Single line"
-        StreamStatsStyle.Detailed -> "Multiline"
-    }
+    @Composable get() = stringResource(when (this) {
+        StreamStatsStyle.Compact -> R.string.overlay_horizontal
+        StreamStatsStyle.Detailed -> R.string.overlay_multiline
+        StreamStatsStyle.Vertical -> R.string.overlay_vertical
+        StreamStatsStyle.Badge -> R.string.overlay_badge
+    })
 
-internal fun StreamStatsStyle.next(): StreamStatsStyle =
-    when (this) {
-        StreamStatsStyle.Compact -> StreamStatsStyle.Detailed
-        StreamStatsStyle.Detailed -> StreamStatsStyle.Compact
-    }
+internal fun StreamStatsStyle.next(): StreamStatsStyle = StreamStatsStyle.entries[(ordinal + 1) % StreamStatsStyle.entries.size]
 
 internal val StreamStatsPosition.label: String
     get() = when (this) {
@@ -1645,8 +1673,8 @@ internal fun AppVersionPanel(settings: AppSettings, onSettingsChange: (AppSettin
     Row(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(SettingsPanelAlt)
+            .clip(RoundedCornerShape(30.dp))
+            .background(accentSurface())
             .clickable {
                 tapCount += 1
                 when (val result = developerOptionsTapResult(tapCount, settings.developerOptionsUnlocked)) {
@@ -1671,11 +1699,12 @@ internal fun AppVersionPanel(settings: AppSettings, onSettingsChange: (AppSettin
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text("OpenNOW Android", color = SettingsText, fontWeight = FontWeight.SemiBold)
-            Text("Version ${BuildConfig.VERSION_NAME}", color = SettingsTextMuted, style = MaterialTheme.typography.bodySmall)
+        OpenNowAppIcon(size = 64.dp)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("OpenNOW Android", color = SettingsText, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            Text("Version ${BuildConfig.VERSION_NAME}", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleMedium)
+            Text("Build ${BuildConfig.VERSION_CODE}", color = SettingsTextMuted, style = MaterialTheme.typography.labelMedium)
         }
-        Text("Build ${BuildConfig.VERSION_CODE}", color = SettingsTextMuted, style = MaterialTheme.typography.labelMedium)
     }
 }
 
@@ -1687,7 +1716,7 @@ internal fun OpenNowGitHubPanel() {
     Row(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(24.dp))
             .background(SettingsPanelAlt)
             .padding(horizontal = 14.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1710,12 +1739,12 @@ internal fun DeveloperPanel() {
     val context = LocalContext.current
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        DEVELOPER_CREDITS.forEach { developer ->
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        DEVELOPER_CREDITS.forEachIndexed { index, developer ->
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
+                    .clip(groupedRowShape(index, DEVELOPER_CREDITS.lastIndex))
                     .background(SettingsPanelAlt)
                     .padding(horizontal = 14.dp, vertical = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1752,12 +1781,13 @@ internal fun ThanksPanel() {
     Row(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(24.dp))
             .background(SettingsPanelAlt)
             .padding(horizontal = 14.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        ExpressiveBadge(Icons.Rounded.Favorite, 40.dp)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(stringResource(R.string.settings_thanks_darkevilpt), color = SettingsText, fontWeight = FontWeight.SemiBold)
             Text(stringResource(R.string.settings_thanks_darkevilpt_note), color = SettingsTextMuted, style = MaterialTheme.typography.bodySmall)
@@ -1770,21 +1800,22 @@ internal fun ThanksPanel() {
 }
 
 @Composable
-internal fun SettingsDonationBanner() {
+internal fun SettingsDonationBanner(expressive: Boolean = false) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = RoundedCornerShape(if (expressive) 28.dp else 16.dp),
+        color = if (expressive) accentSurface() else MaterialTheme.colorScheme.surfaceVariant,
+        contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
         Row(
-            modifier = Modifier.padding(start = 14.dp, end = 8.dp, top = 2.dp, bottom = 2.dp),
+            modifier = if (expressive) Modifier.padding(16.dp) else Modifier.padding(start = 14.dp, end = 8.dp, top = 2.dp, bottom = 2.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = stringResource(R.string.settings_donation_banner),
                 modifier = Modifier.weight(1f),
-                style = MaterialTheme.typography.bodySmall,
+                style = if (expressive) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodySmall,
             )
             DonateButton(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp))
         }
@@ -1817,7 +1848,7 @@ private fun DonateButton(
     }
 }
 
-private suspend fun openExternalUrlOrCopy(
+internal suspend fun openExternalUrlOrCopy(
     context: android.content.Context,
     clipboard: Clipboard,
     url: String,

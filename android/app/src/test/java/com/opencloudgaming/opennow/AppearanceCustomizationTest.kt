@@ -6,6 +6,19 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AppearanceCustomizationTest {
+    @Test fun lockedStylesFallBackAndNoAdsDistributionKeepsTheSavedStyle() {
+        val state = OpenNowUiState(adPolicy = null)
+        val basic = firstInstallSettings(false)
+        assertEquals(InterfaceStyle.Default, basic.interfaceStyle)
+        for (style in InterfaceStyle.entries) {
+            val saved = basic.withInterfaceStyle(style)
+            assertEquals(InterfaceStyle.Default, saved.forAppearanceAccess(false).interfaceStyle)
+            assertEquals(style, saved.forAppearanceAccess(state.canCustomizeAppearance).interfaceStyle)
+            assertEquals(basic, saved.withAppearanceFrom(basic))
+            assertEquals(saved, basic.withAppearanceFrom(saved))
+        }
+    }
+
     @Test
     fun lockedAppearanceKeepsSavedColoursAndBackgroundDuringOtherEdits() {
         val saved = AppSettings(

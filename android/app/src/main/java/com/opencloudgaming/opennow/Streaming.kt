@@ -359,6 +359,7 @@ class NativeStreamClient(
     private var partiallyReliableInputState: DataChannel.State? = null
     private val pendingInputSends = AtomicInteger(0)
     private val workerInputSendConfirmed = AtomicBoolean(false)
+    @Volatile private var dlssStats: GfnDlssStats? = null
     private var statsChannel: DataChannel? = null
     private var lastParsedGameFps: Int? = null
     // The host advertises which controller slots use its low-latency gamepad path. Protocol v3
@@ -669,8 +670,10 @@ class NativeStreamClient(
             .createPeerConnectionFactory()
     }
 
-    fun createRenderer(context: Context, settings: StreamSettings): StreamVideoSurface =
-        StreamVideoSurface(context, settings.hdrEnabled, shouldPreferDirectSdrSurface(settings)).also { rendererView ->
+    fun createRenderer(context: Context, settings: StreamSettings): StreamVideoSurface {
+        val vivoTextureOverride = !settings.hdrEnabled && needsVivoY56TextureOutput(settings)
+        val directSdr = shouldPreferDirectSdrSurface(settings, needsTextureOutput = vivoTextureOverride)
+        return StreamVideoSurface(context, settings.hdrEnabled, directSdr).also { rendererView ->
             renderer?.let { oldRenderer ->
                 releaseRendererInternal(oldRenderer)
             }
@@ -706,9 +709,6 @@ class NativeStreamClient(
                                 "->${videoWidth}x$videoHeight rotation=$rotation keeping transport"
                     }
                     NativeInputDiagnostics.add(resolutionMessage)
-                    if (videoWidth > 0 && videoHeight > 0) {
-                        NativeStreamInputRouter.setDecodedStreamResolution(videoWidth, videoHeight)
-                    }
                     if (transition?.isInitial == false) {
                         scope.launch {
                             if (renderer !== rendererView) return@launch
@@ -725,13 +725,11 @@ class NativeStreamClient(
                         }
                     }
                     rendererView.post {
-                        if (
-                            renderer !== rendererView ||
-                            rendererView.width <= 0 ||
-                            rendererView.height <= 0
-                        ) {
-                            return@post
+                        if (renderer !== rendererView) return@post
+                        rendererView.currentDecodedSize()?.let { (width, height) ->
+                            NativeStreamInputRouter.setDecodedStreamResolution(width, height)
                         }
+                        if (rendererView.width <= 0 || rendererView.height <= 0) return@post
                         val nextFixedSizeSurface = shouldUseFixedSizeStreamSurface(
                             videoWidth = videoWidth,
                             videoHeight = videoHeight,
@@ -767,7 +765,8 @@ class NativeStreamClient(
             rendererView.setEnableHardwareScaler(fixedSizeSurface)
             NativeInputDiagnostics.add(
                 "video renderer surface fixed=$fixedSizeSurface requested=${settings.resolution} " +
-                    "display=${displayMetrics.widthPixels}x${displayMetrics.heightPixels}",
+                    "output=${settings.videoOutput} directSdr=${rendererView.prefersDirectSdr} " +
+                    "vivoTextureOverride=$vivoTextureOverride display=${displayMetrics.widthPixels}x${displayMetrics.heightPixels}",
             )
             rendererView.setMirror(false)
             // Do not give StreamVideoSurface an opaque View background. Its decoded
@@ -796,6 +795,7 @@ class NativeStreamClient(
             }.also(rendererView::addSurfaceCallback)
             attachRendererSinkIfAvailable(rendererView)
         }
+    }
 
     fun releaseRenderer(candidate: StreamVideoSurface) {
         if (renderer !== candidate) return
@@ -868,8 +868,7 @@ class NativeStreamClient(
     }
 
     private fun StreamVideoSurface.setStreamScaling() {
-        // Keep the complete decoded frame inside the SurfaceView. Phone edge-to-edge
-        // presentation is applied by scaling the View itself, never by cropping video.
+        // StreamVideoSurface owns the destination bounds and keeps the full decoded frame.
         setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
     }
 
@@ -892,20 +891,16 @@ class NativeStreamClient(
     }
 
     /**
-     * Applies every mid-session-adjustable setting in one call so overlay and settings-screen
-     * changes reach the renderer, the haptics advertisement, and the input router together. All
-     * three setters are idempotent (guarded on value change), so this is safe to invoke from any
-     * LaunchedEffect keyed on the relevant fields — including on every AndroidView update.
+     * Applies live mouse, sharpening, and haptics settings. Both setters are idempotent, so this
+     * is safe to call on every AndroidView update.
      */
     fun applyLiveSettings(
         rendererSettings: StreamSettings,
         vibrationEnabled: Boolean,
         hapticsOutput: HapticsOutputPreference,
-        stretchToFit: Boolean,
     ) {
         updateRendererSettings(rendererSettings)
         updateHapticsSettings(vibrationEnabled, hapticsOutput)
-        NativeStreamInputRouter.setStretchToFit(stretchToFit)
     }
 
     fun updateControllerMouseAssistAutoArm(enabled: Boolean) {
@@ -2706,7 +2701,7 @@ class NativeStreamClient(
         signaling = GfnSignalingClient(
             session = session,
             settings = settings,
-            reconnect = reconnectAttempts > 0 || transientSignalingFailures > 0,
+            reconnect = session.signalingReconnect || reconnectAttempts > 0 || transientSignalingFailures > 0,
             peerName = signalingPeerName,
         ) { event ->
             // OkHttp invokes WebSocket callbacks on its own threads. Keep transport state on the
@@ -2761,6 +2756,7 @@ class NativeStreamClient(
         reliableInputState = null
         partiallyReliableInputState = null
         statsChannel = null
+        dlssStats = null
         lastParsedGameFps = null
         partiallyReliableGamepadMask = 0
         hidDeviceMask = 0
@@ -2791,6 +2787,7 @@ class NativeStreamClient(
             reliableInputState = null
             partiallyReliableInputState = null
             statsChannel = null
+            dlssStats = null
             lastParsedGameFps = null
             partiallyReliableGamepadMask = 0
             hidDeviceMask = 0
@@ -2813,6 +2810,28 @@ class NativeStreamClient(
         }
     }
 
+    private fun handleSignalingFailure(reason: String, generation: Int) {
+        val disposition = signalingFailureDisposition(reason)
+        recordStreamDiagnostic("signaling failure disposition=$disposition reason=$reason")
+        if (shouldPreserveMediaAfterSignalingFailure(disposition, lastIceState)) {
+            recordStreamDiagnostic("preserving active media transport ICE=${lastIceState?.name}")
+            return
+        }
+        // Even an explicit 410 is verified against the allocation before leaving the stream.
+        when (disposition) {
+            SignalingFailureDisposition.SessionEnded ->
+                requestSessionRecovery("The provider reported that the signaling session ended.")
+            SignalingFailureDisposition.RecoverPeer ->
+                requestSessionRecovery("The server removed the signaling peer.", StreamSessionRecoveryMode.RefreshWebRtcPeer)
+            SignalingFailureDisposition.RecoverSession ->
+                requestSessionRecovery("Signaling endpoint became unavailable while connecting to the cloud session.")
+            SignalingFailureDisposition.RetrySignaling ->
+                scheduleTransientSignalingRetry(reason, generation)
+            SignalingFailureDisposition.RetryTransport ->
+                scheduleTransportReconnect("Signaling failed: $reason", SIGNALING_RECONNECT_DELAY_MS, generation)
+        }
+    }
+
     private fun handleSignaling(event: SignalingEvent, generation: Int) {
         if (generation != transportGeneration) return
         when (event) {
@@ -2822,60 +2841,8 @@ class NativeStreamClient(
                 emitState("Waiting for offer")
                 startOfferTimeout(generation)
             }
-            is SignalingEvent.Disconnected -> {
-                recordStreamDiagnostic("signaling disconnected ${event.reason}")
-                // A clean WebSocket close is never proof that the allocated cloud session ended.
-                // With packet loss or high RTT the signaling socket can close while media remains
-                // healthy or independently reconnectable. Even an explicit 410 is probed through
-                // session recovery before the local client leaves the stream.
-                val disposition = signalingFailureDisposition(event.reason)
-                if (shouldPreserveMediaAfterSignalingFailure(disposition, lastIceState)) {
-                    recordStreamDiagnostic(
-                        "signaling disconnected while ICE=${lastIceState?.name}; preserving active media transport",
-                    )
-                    return
-                }
-                when (disposition) {
-                    SignalingFailureDisposition.SessionEnded -> {
-                        recordStreamDiagnostic("Signaling reported a terminal session response; verifying allocated session before local exit.")
-                        requestSessionRecovery("The provider reported that the signaling session ended.")
-                    }
-                    SignalingFailureDisposition.RecoverPeer,
-                    SignalingFailureDisposition.RecoverSession -> {
-                        recordStreamDiagnostic("Signaling endpoint is stale. Recovering cloud session.")
-                        requestSessionRecovery("Signaling endpoint became unavailable while connecting to the cloud session.")
-                    }
-                    SignalingFailureDisposition.RetrySignaling ->
-                        scheduleTransientSignalingRetry(event.reason, generation)
-                    SignalingFailureDisposition.RetryTransport ->
-                        scheduleTransportReconnect("Signaling disconnected: ${event.reason}", SIGNALING_RECONNECT_DELAY_MS, generation)
-                }
-            }
-            is SignalingEvent.Error -> {
-                recordStreamDiagnostic("signaling error ${event.message}")
-                val disposition = signalingFailureDisposition(event.message)
-                if (shouldPreserveMediaAfterSignalingFailure(disposition, lastIceState)) {
-                    recordStreamDiagnostic(
-                        "signaling error while ICE=${lastIceState?.name}; preserving active media transport",
-                    )
-                    return
-                }
-                when (disposition) {
-                    SignalingFailureDisposition.SessionEnded -> {
-                        recordStreamDiagnostic("Signaling error reported a terminal session response; verifying allocated session before local exit.")
-                        requestSessionRecovery("The provider reported that the signaling session ended.")
-                    }
-                    SignalingFailureDisposition.RecoverPeer,
-                    SignalingFailureDisposition.RecoverSession -> {
-                        recordStreamDiagnostic("Signaling endpoint is stale. Recovering cloud session.")
-                        requestSessionRecovery("Signaling endpoint became unavailable while connecting to the cloud session.")
-                    }
-                    SignalingFailureDisposition.RetrySignaling ->
-                        scheduleTransientSignalingRetry(event.message, generation)
-                    SignalingFailureDisposition.RetryTransport ->
-                        scheduleTransportReconnect("Signaling failed: ${event.message}", SIGNALING_RECONNECT_DELAY_MS, generation)
-                }
-            }
+            is SignalingEvent.Disconnected -> handleSignalingFailure(event.reason, generation)
+            is SignalingEvent.Error -> handleSignalingFailure(event.message, generation)
             is SignalingEvent.Log -> recordStreamDiagnostic(event.message)
             is SignalingEvent.RemoteIce -> {
                 enqueueNativeLifecycleOperation("remote-ice") remoteIce@ {
@@ -3214,7 +3181,7 @@ class NativeStreamClient(
         val target = codec.webRtcCodecName()
         val preferred = receiverCaps
             .filter { it.openNowCodecName() == target }
-            .let { caps -> if (codec == VideoCodec.H265) caps.sortedBy { it.h265ProfilePriority(settings.prefersTenBitVideo()) } else caps }
+            .let { caps -> if (codec == VideoCodec.H265) caps.sortedBy { it.h265ProfilePriority(settings.usesTenBitStreamProfile()) } else caps }
         if (preferred.isEmpty()) return emptyList()
         val auxiliary = receiverCaps.filter { it.openNowCodecName() in WEBRTC_AUXILIARY_VIDEO_CODECS }
         return (preferred + auxiliary).distinctBy { it.preferenceKey() }
@@ -3405,7 +3372,11 @@ class NativeStreamClient(
             if (delayMs > 0) delay(delayMs)
             if (generation != transportGeneration) return@launch
             if (reason == "ICE disconnected" && lastIceState != PeerConnection.IceConnectionState.DISCONNECTED) return@launch
-            restartTransport(reason)
+            if (shouldResumeWebRtcAttachment(transportHasStableMedia, lastIceState)) {
+                requestSessionRecovery(reason, StreamSessionRecoveryMode.ResumeWebRtcAttachment)
+            } else {
+                restartTransport(reason)
+            }
         }
     }
 
@@ -3600,6 +3571,21 @@ class NativeStreamClient(
             key = "channel.$normalizedLabel",
             message = "data channel attached label=$normalizedLabel role=$role state=$initialState",
         )
+        if (normalizedLabel == "control_channel") {
+            // Capture the channel's own state so late callbacks cannot update a replacement peer.
+            val reports = GfnDlssStats()
+            dlssStats = reports
+            channel.registerObserver(object : DataChannel.Observer {
+                override fun onBufferedAmountChange(previousAmount: Long) = Unit
+                override fun onStateChange() {
+                    if (channel.state() == DataChannel.State.CLOSED) reports.clear()
+                }
+                override fun onMessage(buffer: DataChannel.Buffer) {
+                    reports.receive(buffer.data)
+                }
+            })
+            return
+        }
         if (normalizedLabel == "stats_channel") {
             statsChannel = channel
             channel.registerObserver(object : DataChannel.Observer {
@@ -3959,6 +3945,7 @@ class NativeStreamClient(
                 pingMs = pingMs,
                 fps = explicitFps?.roundToInt()?.takeIf { it > 0 } ?: derivedFps?.takeIf { it > 0 },
                 gameFps = lastParsedGameFps,
+                dlss = dlssStats?.latest,
                 receivedFps = receivedFps?.takeIf { it > 0 },
                 decodedFps = derivedFps?.takeIf { it > 0 },
                 resolution = resolution,
@@ -4548,6 +4535,17 @@ class NativeStreamClient(
                 "left=$leftStickX,$leftStickY right=$rightStickX,$rightStickY " +
             "physicalActive=$physicalControllerActive virtualVisible=${includeVirtual && virtualControllerVisible} " +
                 inputChannelStateSummary()
+        }
+        // Keep evidence of simultaneous controls after later single-stick packets replace last-stick.
+        if (includeVirtual && virtualLeftStickActive && (virtualRightStickActive ||
+                (virtualButtons and buttons) != 0 || virtualLeftTrigger != 0 || virtualRightTrigger != 0)) {
+            NativeInputDiagnostics.retainThrottled(
+                key = "controller.virtual-combined.$controllerId",
+                minimumIntervalMs = ANALOG_DIAGNOSTIC_INTERVAL_MS,
+            ) {
+                "combined virtual gamepad slot=$controllerId sent=$sent buttons=$buttons " +
+                    "triggers=$leftTrigger,$rightTrigger left=$leftStickX,$leftStickY right=$rightStickX,$rightStickY"
+            }
         }
         if (leftStickX != 0 || leftStickY != 0 || rightStickX != 0 || rightStickY != 0) {
             NativeInputDiagnostics.retainThrottled(

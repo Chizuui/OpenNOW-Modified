@@ -19,7 +19,6 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,6 +31,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -47,6 +47,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.HourglassEmpty
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.LinearWavyProgressIndicator
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -75,19 +79,23 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
@@ -100,26 +108,55 @@ import kotlin.math.sin
 
 @Composable
 internal fun QueueLoadingScreen(state: OpenNowUiState, viewModel: OpenNowViewModel) {
-    Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(Modifier.weight(1f).fillMaxWidth()) {
-            QueueLoadingContent(state, viewModel)
-        }
+    QueueScreenLayout(banner = {
         if (canShowQueueBanner(state)) {
             QueueBannerAd(
                 sessionId = state.streamSession?.sessionId.orEmpty(),
                 containerColor = if (state.settings.experimentalSpaceUi) SpaceInk else Panel,
             )
         }
+    }) { footerHeight ->
+        ExpressiveSection(enabled = !state.settings.experimentalSpaceUi) {
+            QueueLoadingContent(state, viewModel, footerHeight)
+        }
+    }
+}
+
+private enum class QueueScreenSlot { Content, Footer }
+
+@Composable
+internal fun QueueScreenLayout(
+    banner: @Composable () -> Unit,
+    content: @Composable (footerHeight: Int) -> Unit,
+) {
+    SubcomposeLayout(Modifier.fillMaxSize()) { constraints ->
+        val footer = subcompose(QueueScreenSlot.Footer) { Box { banner() } }
+            .single().measure(constraints.copy(minHeight = 0))
+        val footerHeight = footer.height
+        val contentHeight = constraints.maxHeight - footerHeight
+        val queue = subcompose(QueueScreenSlot.Content) { Box { content(footerHeight) } }
+            .single().measure(constraints.copy(minHeight = contentHeight, maxHeight = contentHeight))
+        layout(queue.width, constraints.maxHeight) {
+            queue.placeRelative(0, 0)
+            footer.placeRelative(0, contentHeight)
+        }
+    }
+}
+
+internal fun Alignment.centerAboveQueueFooter(footerHeight: Int): Alignment {
+    if (footerHeight == 0) return this
+    return Alignment { size, space, layoutDirection ->
+        // Center against the full viewport and keep the panel above the footer on short screens.
+        val viewport = IntSize(space.width, space.height + footerHeight)
+        val center = align(size, viewport, layoutDirection)
+        center.copy(y = minOf(center.y, space.height - size.height))
     }
 }
 
 @Composable
-private fun QueueLoadingContent(state: OpenNowUiState, viewModel: OpenNowViewModel) {
+private fun QueueLoadingContent(state: OpenNowUiState, viewModel: OpenNowViewModel, footerHeight: Int) {
     BackHandler(
-        enabled = canMinimizeStreamLaunch(
-            streamStatus = state.streamStatus,
-            sessionReady = state.streamSession?.isReadyForStream() == true,
-        ),
+        enabled = state.canMinimizeLaunch(),
         onBack = viewModel::minimizeStreamLaunch,
     )
     val session = state.streamSession
@@ -137,15 +174,35 @@ private fun QueueLoadingContent(state: OpenNowUiState, viewModel: OpenNowViewMod
         }
     }
     val queuePosition = activeQueuePosition(state)
-    val visibleQueuePosition = rememberStableQueuePosition(session?.sessionId, queuePosition)
+    val visibleQueuePosition = rememberStableQueuePosition(state.queueLaunchId, queuePosition)
     val launchStatus = queueLaunchStatus(state, visibleQueuePosition)
     val queueCopy = queueLaunchStatusText(state, visibleQueuePosition)
+    val queueWait by viewModel.queueWait.collectAsStateWithLifecycle()
+    val waitCopy = if (state.xboxActive) {
+        xboxWaitText(state.partner.launch)
+    } else if (state.streamStatus == "queue" && queuePosition != null &&
+        launchStatus.kind == QueueLaunchStatusKind.QueuePosition && session?.adState?.isQueuePaused != true
+    ) {
+        queueWaitText(queueWait?.takeIf { it.sessionId == session?.sessionId })
+    } else {
+        null
+    }
     val isSettingUp = launchStatus.kind == QueueLaunchStatusKind.ConnectingStream ||
         launchStatus.kind == QueueLaunchStatusKind.SettingUpRig
     val setupProgress = remember(session?.sessionId) { Animatable(0f) }
     val setupProgressProvider = remember(setupProgress) { { setupProgress.value } }
-    LaunchedEffect(isSettingUp, session?.sessionId) {
-        if (isSettingUp) {
+    val reduceMotion = LocalReduceMotion.current
+    LaunchedEffect(isSettingUp, session?.sessionId, reduceMotion) {
+        if (isSettingUp && reduceMotion) {
+            // Keep setup feedback without running a frame clock alongside decoder startup.
+            val start = SystemClock.elapsedRealtime()
+            do {
+                val elapsed = SystemClock.elapsedRealtime() - start
+                setupProgress.snapTo(QUEUE_SETUP_PROGRESS_LIMIT * (elapsed.toFloat() / QUEUE_SETUP_PROGRESS_DURATION_MS).coerceAtMost(1f))
+                if (elapsed >= QUEUE_SETUP_PROGRESS_DURATION_MS) break
+                delay(250L)
+            } while (true)
+        } else if (isSettingUp) {
             setupProgress.snapTo(0f)
             setupProgress.animateTo(
                 targetValue = QUEUE_SETUP_PROGRESS_LIMIT,
@@ -159,17 +216,20 @@ private fun QueueLoadingContent(state: OpenNowUiState, viewModel: OpenNowViewMod
         }
     }
     if (state.settings.experimentalSpaceUi && !hasPlayableAd) {
+        val statusAlignment = remember(footerHeight) { Alignment.CenterStart.centerAboveQueueFooter(footerHeight) }
         SpaceLaunchScreen(state, queueCopy,
-            queuePosition = visibleQueuePosition.takeIf { launchStatus.kind == QueueLaunchStatusKind.QueuePosition },
+            queuePosition = launchStatus.queuePosition,
+            waitCopy = waitCopy,
             connectingProgress = setupProgressProvider.takeIf { isSettingUp },
             onMinimize = viewModel::minimizeStreamLaunch,
-            onCancel = { viewModel.stopStream(StreamStopOrigin.QueueCancel) })
+            onCancel = { viewModel.stopStream(StreamStopOrigin.QueueCancel) },
+            statusAlignment = statusAlignment)
         return
     }
-    val reduceMotion = LocalReduceMotion.current
     val entranceState = remember(game?.id) {
         MutableTransitionState(false).apply { targetState = true }
     }
+    val contentAlignment = remember(footerHeight) { Alignment.Center.centerAboveQueueFooter(footerHeight) }
 
     BoxWithConstraints(
         Modifier
@@ -179,18 +239,22 @@ private fun QueueLoadingContent(state: OpenNowUiState, viewModel: OpenNowViewMod
         contentAlignment = Alignment.Center,
     ) {
         if (state.settings.experimentalSpaceUi) Box(Modifier.fillMaxSize().background(SpaceInk))
-        else QueueAmbientBackdrop(
+        else if (reduceMotion || isSettingUp || hasPlayableAd || !androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused) {
+            Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
+                listOf(accentSurface(), Background),
+            )))
+        } else QueueAmbientBackdrop(
             accent = state.settings.uiAccent.color,
-            queuePosition = visibleQueuePosition,
+            queuePosition = launchStatus.queuePosition,
         )
         val useLandscapeAdLayout = hasPlayableAd && maxWidth > maxHeight
-        val canScrollQueueStatus = maxHeight < 360.dp
+        val horizontal = maxWidth >= 560.dp && maxWidth > maxHeight
 
         Box(
             Modifier
                 .fillMaxSize()
                 .padding(18.dp),
-            contentAlignment = Alignment.Center,
+            contentAlignment = contentAlignment,
         ) {
             AnimatedVisibility(
                 visibleState = entranceState,
@@ -217,7 +281,8 @@ private fun QueueLoadingContent(state: OpenNowUiState, viewModel: OpenNowViewMod
                         viewModel = viewModel,
                         game = game,
                         queueCopy = queueCopy,
-                        queuePosition = visibleQueuePosition,
+                        queuePosition = launchStatus.queuePosition,
+                        waitCopy = waitCopy,
                         connectingProgress = setupProgressProvider.takeIf { isSettingUp },
                         error = state.error,
                         playbackKey = session?.sessionId.orEmpty(),
@@ -229,17 +294,20 @@ private fun QueueLoadingContent(state: OpenNowUiState, viewModel: OpenNowViewMod
                             .widthIn(max = if (useLandscapeAdLayout) 900.dp else 620.dp),
                     )
                 } else {
-                    val scroll = if (canScrollQueueStatus) Modifier.verticalScroll(rememberScrollState()) else Modifier
+                    val classic = LocalInterfaceStyle.current == InterfaceStyle.Default
                     QueueStatusPanel(
                         game = game,
                         queueCopy = queueCopy,
-                        queuePosition = visibleQueuePosition,
+                        queuePosition = launchStatus.queuePosition,
+                        waitCopy = waitCopy,
                         connectingProgress = setupProgressProvider.takeIf { isSettingUp },
                         error = state.error,
-                        compact = false,
-                        onMinimize = viewModel::minimizeStreamLaunch,
+                        horizontal = horizontal,
+                        onMinimize = if (state.canMinimizeLaunch()) viewModel::minimizeStreamLaunch else null,
                         onCancel = { viewModel.stopStream(StreamStopOrigin.QueueCancel) },
-                        modifier = Modifier.fillMaxWidth().then(scroll),
+                        modifier = (if (classic) Modifier else Modifier.widthIn(max = if (horizontal) 780.dp else 396.dp))
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState()),
                     )
                 }
             }
@@ -253,75 +321,59 @@ private fun QueueAmbientBackdrop(
     queuePosition: Int?,
     modifier: Modifier = Modifier,
 ) {
-    val reduceMotion = LocalReduceMotion.current
-    val driftA: State<Float>
-    val driftB: State<Float>
-    val phase: State<Float>
-    val shimmer: State<Float>
-    val orbADim: State<Float>
-    val orbBDim: State<Float>
-    if (reduceMotion) {
-        driftA = remember { mutableFloatStateOf(0f) }
-        driftB = remember { mutableFloatStateOf(0f) }
-        phase = remember { mutableFloatStateOf(0f) }
-        shimmer = remember { mutableFloatStateOf(0f) }
-        orbADim = remember { mutableFloatStateOf(0.52f) }
-        orbBDim = remember { mutableFloatStateOf(0.4f) }
-    } else {
-        val transition = rememberInfiniteTransition(label = "queue-ambient")
-        driftA = transition.animateFloat(
-            initialValue = -1f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 11000, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "queue-ambient-drift-a",
-        )
-        driftB = transition.animateFloat(
-            initialValue = 1f,
-            targetValue = -1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 14000, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "queue-ambient-drift-b",
-        )
-        phase = transition.animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 16000, easing = LinearEasing),
-            ),
-            label = "queue-ambient-phase",
-        )
-        shimmer = transition.animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 5200, easing = LinearEasing),
-            ),
-            label = "queue-ambient-shimmer",
-        )
-        orbADim = transition.animateFloat(
-            initialValue = 0.35f,
-            targetValue = 0.72f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 8200, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "queue-ambient-orb-a-dim",
-        )
-        orbBDim = transition.animateFloat(
-            initialValue = 0.26f,
-            targetValue = 0.56f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 9800, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "queue-ambient-orb-b-dim",
-        )
-    }
+    val transition = rememberInfiniteTransition(label = "queue-ambient")
+    val driftA = transition.animateFloat(
+        initialValue = -1f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 11000, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "queue-ambient-drift-a",
+    )
+    val driftB = transition.animateFloat(
+        initialValue = 1f,
+        targetValue = -1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 14000, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "queue-ambient-drift-b",
+    )
+    val phase = transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 16000, easing = LinearEasing),
+        ),
+        label = "queue-ambient-phase",
+    )
+    val shimmer = transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 5200, easing = LinearEasing),
+        ),
+        label = "queue-ambient-shimmer",
+    )
+    val orbADim = transition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 0.72f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 8200, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "queue-ambient-orb-a-dim",
+    )
+    val orbBDim = transition.animateFloat(
+        initialValue = 0.26f,
+        targetValue = 0.56f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 9800, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "queue-ambient-orb-b-dim",
+    )
 
     BoxWithConstraints(
         modifier
@@ -460,11 +512,12 @@ internal fun AnimatedQueueStatusText(
         return
     }
 
+    val parts = remember(queueCopy, queuePosition) { queueStatusParts(queueCopy, queuePosition) }
     var previousQueuePosition by remember { mutableStateOf<Int?>(null) }
     val numberProgress = remember { Animatable(1f) }
     var numberTrigger by remember { mutableStateOf(0) }
-    var numberFrom by remember { mutableStateOf(queuePosition.toString()) }
-    var numberTo by remember { mutableStateOf(queuePosition.toString()) }
+    var numberFrom by remember { mutableStateOf(parts.number) }
+    var numberTo by remember { mutableStateOf(parts.number) }
     val heat = queueUrgency(queuePosition)
     val hotQueue = queuePosition < 10
     val glow: State<Float>
@@ -502,16 +555,16 @@ internal fun AnimatedQueueStatusText(
         label = "queue-status-color",
     )
 
-    LaunchedEffect(queuePosition) {
+    LaunchedEffect(queuePosition, parts.number) {
         val current = queuePosition
         val previous = previousQueuePosition
         if (previous != null && current < previous) {
-            numberFrom = previous.toString()
-            numberTo = current.toString()
+            numberFrom = numberTo
+            numberTo = parts.number
             numberTrigger += 1
         } else {
-            numberFrom = current.toString()
-            numberTo = current.toString()
+            numberFrom = parts.number
+            numberTo = parts.number
         }
         previousQueuePosition = current
     }
@@ -532,7 +585,6 @@ internal fun AnimatedQueueStatusText(
     val moleculeCagePx = with(LocalDensity.current) {
         (if (hotQueue) (0.45f + heat * 1.45f).dp else 0.dp).toPx()
     }
-    val parts = queueStatusParts(queueCopy, queuePosition)
     val numberAnimating = numberTrigger > 0 && numberFrom != numberTo
     val numberTravelPx = with(LocalDensity.current) { (if (compact) 18.dp else 22.dp).toPx() }
 
@@ -614,6 +666,8 @@ private fun AnimatedQueueNumber(
                 scaleX = pulse
                 scaleY = pulse
             },
+        // The sentence follows the locale, but digit slots always run left to right.
+        horizontalArrangement = Arrangement.Absolute.Left,
         verticalAlignment = Alignment.CenterVertically,
     ) {
         repeat(slotCount) { slotIndex ->
@@ -719,13 +773,18 @@ private data class QueueStatusParts(
 
 private fun queueStatusParts(queueCopy: String, queuePosition: Int): QueueStatusParts {
     val number = queuePosition.toString()
-    val index = queueCopy.indexOf(number)
+    // Android can format %d with Arabic-Indic digits. Keep the original glyphs.
+    val index = queueCopy.indexOf(number).takeIf { it >= 0 } ?: queueCopy.indices.firstOrNull { start ->
+        number.indices.all { offset ->
+            queueCopy.getOrNull(start + offset)?.digitToIntOrNull() == number[offset].digitToInt()
+        }
+    } ?: -1
     if (index < 0) {
         return QueueStatusParts(prefix = "$queueCopy ", number = number, suffix = "")
     }
     return QueueStatusParts(
         prefix = queueCopy.substring(0, index),
-        number = number,
+        number = queueCopy.substring(index, index + number.length),
         suffix = queueCopy.substring(index + number.length),
     )
 }
@@ -743,14 +802,13 @@ private fun activeQueuePosition(state: OpenNowUiState): Int? =
 private fun rememberStableQueuePosition(sessionId: String?, queuePosition: Int?): Int? {
     var stableQueuePosition by remember(sessionId) { mutableStateOf(queuePosition) }
     LaunchedEffect(sessionId, queuePosition) {
-        val nextPosition = lowerOnlyQueuePosition(stableQueuePosition, queuePosition)
-        if (nextPosition == stableQueuePosition) return@LaunchedEffect
-        if (nextPosition == null || stableQueuePosition == null) {
-            stableQueuePosition = nextPosition
+        if (queuePosition == stableQueuePosition) return@LaunchedEffect
+        if (queuePosition == null || stableQueuePosition == null) {
+            stableQueuePosition = queuePosition
             return@LaunchedEffect
         }
         delay(QUEUE_POSITION_VISUAL_SETTLE_MS)
-        stableQueuePosition = lowerOnlyQueuePosition(stableQueuePosition, nextPosition)
+        stableQueuePosition = queuePosition
     }
     return stableQueuePosition
 }
@@ -758,29 +816,61 @@ private fun rememberStableQueuePosition(sessionId: String?, queuePosition: Int?)
 @Composable
 private fun queueLaunchStatusText(state: OpenNowUiState, queuePosition: Int?): String {
     val status = queueLaunchStatus(state, queuePosition)
-    return when (status.kind) {
-        QueueLaunchStatusKind.QueuePosition -> stringResource(R.string.queue_position, requireNotNull(status.queuePosition))
-        QueueLaunchStatusKind.WaitingForRig -> stringResource(R.string.queue_waiting_for_rig)
-        QueueLaunchStatusKind.ConnectingStream -> stringResource(R.string.queue_connecting_stream)
-        QueueLaunchStatusKind.ResumingSession -> stringResource(R.string.queue_resuming_session)
-        QueueLaunchStatusKind.SettingUpRig -> stringResource(R.string.queue_setting_up_rig)
-        QueueLaunchStatusKind.StartingSession -> stringResource(R.string.queue_starting_session)
+    val label = status.labelResource(state.xboxActive)
+    return if (status.queuePosition != null) stringResource(label, status.queuePosition) else stringResource(label)
+}
+
+@Composable
+private fun xboxWaitText(launch: PartnerLaunch?): String? {
+    val since = launch?.waitingSinceMs ?: return null
+    launch.estimatedWaitSeconds?.let { return stringResource(R.string.xbox_queue_estimate, it) }
+    var elapsed by remember(since) { mutableStateOf(0L) }
+    LaunchedEffect(since) {
+        while (true) {
+            elapsed = (SystemClock.elapsedRealtime() - since).coerceAtLeast(0L) / 1000L
+            delay(1000L)
+        }
+    }
+    return stringResource(R.string.xbox_queue_elapsed, elapsed / 60, elapsed % 60)
+}
+
+@Composable
+private fun queueWaitText(update: QueueWaitUpdate?): String? {
+    if (update == null) return null
+    var expired by remember(update.expiresAtMs) { mutableStateOf(false) }
+    LaunchedEffect(update.expiresAtMs) {
+        delay((update.expiresAtMs - SystemClock.elapsedRealtime()).coerceAtLeast(0))
+        expired = true
+    }
+    if (expired || SystemClock.elapsedRealtime() >= update.expiresAtMs) return null
+    return when (val status = update.status) {
+        QueueWaitStatus.Holding -> stringResource(R.string.queue_wait_holding)
+        is QueueWaitStatus.Estimate -> when {
+            status.lowMinutes > 60 -> stringResource(R.string.queue_wait_over_one_hour)
+            status.lowMinutes == 1 && status.highMinutes == 1 -> stringResource(R.string.queue_wait_about_one_minute)
+            status.lowMinutes == status.highMinutes -> stringResource(R.string.queue_wait_about_minutes, status.lowMinutes)
+            status.highMinutes > 60 -> stringResource(R.string.queue_wait_open_range, status.lowMinutes)
+            else -> stringResource(R.string.queue_wait_range, status.lowMinutes, status.highMinutes)
+        }
     }
 }
 
+@Composable
+private fun QueueWaitLabel(copy: String) {
+    Text(copy, color = TextMuted, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun QueueProgressIndicator(
     connectingProgress: (() -> Float)?,
     modifier: Modifier = Modifier,
 ) {
-    if (connectingProgress == null) {
-        LinearProgressIndicator(modifier)
-    } else {
-        LinearProgressIndicator(
-            progress = connectingProgress,
-            modifier = modifier,
-            drawStopIndicator = {},
-        )
+    when {
+        connectingProgress != null -> ExpressiveProgress(connectingProgress, modifier)
+        LocalReduceMotion.current || LocalInterfaceStyle.current != InterfaceStyle.Material3 -> LinearProgressIndicator(modifier)
+        else -> LinearWavyProgressIndicator(modifier = modifier,
+            trackColor = MaterialTheme.colorScheme.primary.copy(alpha = .2f))
     }
 }
 
@@ -801,127 +891,120 @@ private fun QueueStatusPanel(
     game: GameInfo?,
     queueCopy: String,
     queuePosition: Int?,
+    waitCopy: String?,
     connectingProgress: (() -> Float)?,
     error: String?,
-    compact: Boolean,
-    onMinimize: () -> Unit,
+    horizontal: Boolean,
+    onMinimize: (() -> Unit)?,
     onCancel: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val context = LocalContext.current
-    Column(
-        modifier,
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        val imageWidth = if (compact) 154.dp else 220.dp
+    if (LocalInterfaceStyle.current == InterfaceStyle.Default) {
+        Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+            UrlImage(
+                gameTvBannerImageUrl(LocalContext.current, game),
+                Modifier.width(220.dp).aspectRatio(16f / 9f).clip(RoundedCornerShape(14.dp)),
+            )
+            Spacer(Modifier.height(16.dp))
+            Text(
+                game?.title ?: stringResource(R.string.queue_starting_stream),
+                color = TextPrimary,
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+            )
+            AnimatedQueueStatusText(queueCopy, queuePosition, compact = false)
+            waitCopy?.let { QueueWaitLabel(it) }
+            Spacer(Modifier.height(18.dp))
+            Column(Modifier.fillMaxWidth(.7f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                QueueProgressIndicator(connectingProgress, Modifier.fillMaxWidth())
+                QueueActions(false, onMinimize, onCancel)
+            }
+            error?.let {
+                Spacer(Modifier.height(12.dp))
+                Text(it, color = Color(0xffff9f9f), textAlign = TextAlign.Center)
+            }
+        }
+        return
+    }
+    val artwork: @Composable (Modifier) -> Unit = { layout ->
         UrlImage(
-            gameTvBannerImageUrl(context, game),
-            Modifier
-                .width(imageWidth)
-                .aspectRatio(16f / 9f)
-                .clip(RoundedCornerShape(14.dp)),
+            gameTvBannerImageUrl(LocalContext.current, game),
+            layout.aspectRatio(16f / 9f).clip(
+                if (horizontal) RoundedCornerShape(28.dp) else groupedRowShape(0, 1)
+            ),
         )
-        Spacer(Modifier.height(if (compact) 12.dp else 16.dp))
-        Text(
-            game?.title ?: stringResource(R.string.queue_starting_stream),
-            color = TextPrimary,
-            style = if (compact) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.Bold,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.Center,
-        )
-        AnimatedQueueStatusText(
-            queueCopy = queueCopy,
-            queuePosition = queuePosition,
-            compact = compact,
-        )
-        Spacer(Modifier.height(if (compact) 14.dp else 18.dp))
-        QueueProgressIndicator(
-            connectingProgress = connectingProgress,
-            modifier = Modifier.fillMaxWidth(if (compact) 0.9f else 0.7f),
-        )
-        Spacer(Modifier.height(12.dp))
-        Row(
-            Modifier.fillMaxWidth(if (compact) 0.92f else 0.7f),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            OutlinedButton(onClick = onMinimize, modifier = Modifier.weight(1f)) {
-                Text(stringResource(R.string.action_minimize), maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+    val status: @Composable (Modifier) -> Unit = { layout ->
+        Column(layout, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            val shape = if (horizontal || LocalInterfaceStyle.current != InterfaceStyle.Material3)
+                panelShape(28) else groupedRowShape(1, 1)
+            Surface(
+                modifier = Modifier.fillMaxWidth().glassEdge(shape),
+                shape = shape,
+                color = if (glassEnabled) MaterialTheme.colorScheme.surface else Panel.copy(alpha = .96f),
+                contentColor = TextPrimary,
+            ) {
+                Column(
+                    Modifier.padding(horizontal = 20.dp, vertical = if (horizontal) 14.dp else 20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        game?.title ?: stringResource(R.string.queue_starting_stream),
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center,
+                    )
+                    if (queuePosition != null) {
+                        Row(
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(accentSurface())
+                                .padding(horizontal = 16.dp, vertical = 8.dp)
+                                .clearAndSetSemantics { contentDescription = queueCopy },
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(stringResource(R.string.queue_title), style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold)
+                                Text(stringResource(R.string.queue_live_position), color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    style = MaterialTheme.typography.bodySmall)
+                            }
+                            AnimatedQueueStatusText(
+                                queueCopy = queuePosition.toString(),
+                                queuePosition = queuePosition,
+                                compact = horizontal,
+                                style = MaterialTheme.typography.displaySmall.copy(fontWeight = FontWeight.Bold),
+                                contentColor = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    } else {
+                        Text(queueCopy, color = MaterialTheme.colorScheme.primary,
+                            style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+                    }
+                    QueueProgressIndicator(connectingProgress, Modifier.fillMaxWidth())
+                    waitCopy?.let { QueueWaitLabel(it) }
+                }
             }
-            OutlinedButton(onClick = onCancel, modifier = Modifier.weight(1f)) {
-                Text(stringResource(R.string.action_cancel), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            QueueActions(stack = false, onMinimize = onMinimize, onCancel = onCancel)
+            error?.let {
+                Text(it, Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.error, textAlign = TextAlign.Center)
             }
-        }
-        if (compact && queuePosition != null) {
-            Spacer(Modifier.height(14.dp))
-            LandscapeQueuePositionDock(queuePosition = queuePosition)
-        }
-        error?.let {
-            Spacer(Modifier.height(12.dp))
-            Text(it, color = Color(0xffff9f9f), textAlign = TextAlign.Center)
         }
     }
-}
-
-@Composable
-private fun LandscapeQueuePositionDock(queuePosition: Int, modifier: Modifier = Modifier) {
-    val accent = queueUrgencyColor(queuePosition)
-    val heat = queueUrgency(queuePosition)
-    val shape = RoundedCornerShape(16.dp)
-    Box(
-        modifier
-            .fillMaxWidth(0.92f)
-            .clip(shape)
-            .background(
-                Brush.horizontalGradient(
-                    listOf(
-                        accent.copy(alpha = 0.18f + heat * 0.16f),
-                        PanelAlt.copy(alpha = 0.94f),
-                        Color.Black.copy(alpha = 0.36f),
-                    ),
-                ),
-            )
-            .border(1.dp, accent.copy(alpha = 0.32f + heat * 0.36f), shape)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-    ) {
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.Bottom,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    stringResource(R.string.queue_title),
-                    color = TextMuted,
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    stringResource(R.string.queue_live_position),
-                    color = TextMuted.copy(alpha = 0.78f),
-                    style = MaterialTheme.typography.labelSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Text(
-                queuePosition.toString(),
-                color = accent,
-                style = MaterialTheme.typography.displaySmall.copy(
-                    fontWeight = FontWeight.Black,
-                    shadow = Shadow(
-                        color = accent.copy(alpha = 0.24f + heat * 0.42f),
-                        offset = Offset(0f, 0f),
-                        blurRadius = 18f + heat * 14f,
-                    ),
-                ),
-                maxLines = 1,
-                textAlign = TextAlign.End,
-            )
+    if (horizontal) {
+        Row(modifier, horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            artwork(Modifier.weight(1f))
+            status(Modifier.weight(1f))
+        }
+    } else {
+        Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            artwork(Modifier.fillMaxWidth())
+            status(Modifier.fillMaxWidth())
         }
     }
 }
@@ -934,6 +1017,7 @@ private fun QueueAdPanel(
     game: GameInfo?,
     queueCopy: String,
     queuePosition: Int?,
+    waitCopy: String?,
     connectingProgress: (() -> Float)?,
     error: String?,
     playbackKey: String,
@@ -944,7 +1028,7 @@ private fun QueueAdPanel(
 ) {
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(28.dp),
         color = Panel.copy(alpha = 0.95f),
         tonalElevation = 8.dp,
     ) {
@@ -971,6 +1055,7 @@ private fun QueueAdPanel(
                     QueueStatusAndActions(
                         queueCopy = queueCopy,
                         queuePosition = queuePosition,
+                        waitCopy = waitCopy,
                         connectingProgress = connectingProgress,
                         compact = true,
                         stackActions = true,
@@ -1001,6 +1086,7 @@ private fun QueueAdPanel(
                 QueueStatusAndActions(
                     queueCopy = queueCopy,
                     queuePosition = queuePosition,
+                    waitCopy = waitCopy,
                     connectingProgress = connectingProgress,
                     compact = false,
                     stackActions = false,
@@ -1071,6 +1157,7 @@ private fun QueueAdHeading(game: GameInfo?, compact: Boolean) {
 private fun QueueStatusAndActions(
     queueCopy: String,
     queuePosition: Int?,
+    waitCopy: String?,
     connectingProgress: (() -> Float)?,
     compact: Boolean,
     stackActions: Boolean,
@@ -1078,7 +1165,7 @@ private fun QueueStatusAndActions(
     onCancel: () -> Unit,
 ) {
     Column(
-        Modifier.fillMaxWidth(if (compact) 1f else 0.7f),
+        Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 10.dp),
     ) {
@@ -1087,29 +1174,55 @@ private fun QueueStatusAndActions(
             queuePosition = queuePosition,
             compact = compact,
         )
+        waitCopy?.let { QueueWaitLabel(it) }
         QueueProgressIndicator(
             connectingProgress = connectingProgress,
             modifier = Modifier.fillMaxWidth(),
         )
-        if (stackActions) {
-            OutlinedButton(onClick = onMinimize, modifier = Modifier.fillMaxWidth()) {
-                Text(stringResource(R.string.action_minimize), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        QueueActions(stackActions, onMinimize, onCancel)
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun QueueActions(stack: Boolean, onMinimize: (() -> Unit)?, onCancel: () -> Unit) {
+    val actions: @Composable (Modifier) -> Unit = { layout ->
+        val height = if (stack) 48.dp else 52.dp
+        val padding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+        if (LocalInterfaceStyle.current == InterfaceStyle.Default) {
+            if (onMinimize != null) OutlinedButton(onClick = onMinimize, modifier = layout, contentPadding = padding) {
+                Text(stringResource(R.string.action_minimize), maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
-            OutlinedButton(onClick = onCancel, modifier = Modifier.fillMaxWidth()) {
-                Text(stringResource(R.string.action_cancel), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            OutlinedButton(onClick = onCancel, modifier = layout, contentPadding = padding) {
+                Text(stringResource(R.string.action_cancel), maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
         } else {
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            if (onMinimize != null) FilledTonalButton(
+                onClick = onMinimize,
+                modifier = layout.heightIn(min = height),
+                shapes = ButtonDefaults.shapesFor(height),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = accentSurface(), contentColor = MaterialTheme.colorScheme.primary,
+                ),
+                contentPadding = padding,
             ) {
-                OutlinedButton(onClick = onMinimize, modifier = Modifier.weight(1f)) {
-                    Text(stringResource(R.string.action_minimize), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                OutlinedButton(onClick = onCancel, modifier = Modifier.weight(1f)) {
-                    Text(stringResource(R.string.action_cancel), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
+                Text(stringResource(R.string.action_minimize), maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
+            OutlinedButton(
+                onClick = onCancel,
+                modifier = layout.heightIn(min = height),
+                shapes = ButtonDefaults.shapesFor(height),
+                contentPadding = padding,
+            ) {
+                Text(stringResource(R.string.action_cancel), maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+    if (stack) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { actions(Modifier.fillMaxWidth()) }
+    } else {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            actions(Modifier.weight(1f))
         }
     }
 }
@@ -1121,7 +1234,7 @@ internal fun SpaceMinimizedQueueControl(
     onRestore: () -> Unit,
     onCancel: () -> Unit,
 ) {
-    val position = rememberStableQueuePosition(state.streamSession?.sessionId, activeQueuePosition(state))
+    val position = rememberStableQueuePosition(state.queueLaunchId, activeQueuePosition(state))
     val status = queueLaunchStatusText(state, position)
     val title = state.streamGame?.title ?: stringResource(R.string.queue_starting_stream)
     val showOutline = state.page != AppPage.Settings
@@ -1150,7 +1263,7 @@ internal fun MinimizedQueueDock(
     modifier: Modifier = Modifier,
 ) {
     val queuePosition = activeQueuePosition(state)
-    val visibleQueuePosition = rememberStableQueuePosition(state.streamSession?.sessionId, queuePosition)
+    val visibleQueuePosition = rememberStableQueuePosition(state.queueLaunchId, queuePosition)
     val queueCopy = queueLaunchStatusText(state, visibleQueuePosition)
     Surface(
         modifier = modifier

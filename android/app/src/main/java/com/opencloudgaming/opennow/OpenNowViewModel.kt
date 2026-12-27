@@ -29,6 +29,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -65,8 +66,9 @@ enum class AppPage {
 }
 
 enum class SettingsRouteTarget {
+    BugReports,
     Account,
-    General,
+    Updates,
     Stream,
     Interface,
 }
@@ -195,6 +197,25 @@ internal fun streamSessionRecoveryDisposition(
     }
 }
 
+/** A removed WebRTC peer needs a new registration, not a new allocation. Reuse only the
+ * first fresh, complete confirmation of this exact session. Repeated failures take the
+ * full lookup and validation path within the existing session recovery budget.
+ */
+internal fun canReuseWebRtcPeerProbe(
+    mode: StreamSessionRecoveryMode,
+    attempt: Int,
+    previousSessionId: String,
+    probe: SessionInfo,
+    settings: StreamSettings,
+): Boolean {
+    if (mode != StreamSessionRecoveryMode.RefreshWebRtcPeer || attempt != 1) return false
+    if (previousSessionId.isBlank() || probe.sessionId != previousSessionId || !probe.isReadyForStream()) return false
+    if (probe.nativeTransportRequired || probe.usesNvstTransport(settings)) return false
+    val monitor = probe.monitorSnapshot ?: return false
+    return parseResolutionPixelsOrNull(monitor.returnedResolution) == streamResolutionPixels(settings) &&
+        monitor.returnedFps == settings.fps
+}
+
 internal fun isLikelyDirectSessionServerUrl(value: String): Boolean {
     val host = value.toHttpUrlOrNull()?.host ?: return false
     fun isIpv4Parts(parts: List<String>): Boolean =
@@ -274,7 +295,7 @@ data class OpenNowUiState(
     val initializing: Boolean = false,
     val page: AppPage = AppPage.Home,
     val authSession: AuthSession? = null,
-    val boosteroid: BoosteroidPresentation = BoosteroidPresentation(),
+    val partner: PartnerPresentation = PartnerPresentation(),
     val providers: List<LoginProvider> = listOf(defaultProvider()),
     val selectedProvider: LoginProvider = defaultProvider(),
     val savedAccounts: List<SavedAccount> = emptyList(),
@@ -303,6 +324,8 @@ data class OpenNowUiState(
     val settingsRouteTarget: SettingsRouteTarget? = null,
     val settings: AppSettings = AppSettings(),
     val androidTvProfile: Boolean = false,
+    val adPolicy: OpenNowAdPolicy? = OpenNowAdPolicy(),
+    val adSupportId: String? = null,
     val appearanceCustomizationUnlocked: Boolean = false,
     val supportNoticeDismissed: Boolean = false,
     val codecReport: RuntimeCodecReport? = null,
@@ -313,6 +336,10 @@ data class OpenNowUiState(
     val activeSession: ActiveSessionInfo? = null,
     val activeSessionDecision: ActiveSessionDecision? = null,
     val streamSession: SessionInfo? = null,
+    // Detach the renderer during recovery without losing the allocation targeted by Cancel.
+    val recoveringSession: SessionInfo? = null,
+    // A same-endpoint recovery can finish before Compose observes the intermediate null session.
+    val streamRecoveryGeneration: Long = 0,
     val manuallySelectedServerForReport: Boolean = false,
     val activeStreamSettings: StreamSettings? = null,
     val resumedStreamSession: Boolean = false,
@@ -376,6 +403,11 @@ internal fun OpenNowUiState.hasLoadedCatalogGames(): Boolean =
 internal const val CATALOG_RETRY_MAX_ATTEMPTS = 4
 internal const val CATALOG_RETRY_BASE_DELAY_MS = 2_000L
 internal const val CATALOG_RETRY_MAX_DELAY_MS = 30_000L
+
+// A CDN block has already survived the alternate endpoint. Wait for a manual refresh
+// or foreground transition instead of repeating the same catalog and sign-in requests.
+internal fun shouldScheduleCatalogRetry(error: Throwable, attempt: Int): Boolean =
+    error !is GfnGraphQlBlockedException && attempt < CATALOG_RETRY_MAX_ATTEMPTS
 
 internal fun catalogRetryDelayMs(attempt: Int): Long =
     (CATALOG_RETRY_BASE_DELAY_MS shl attempt.coerceIn(0, 16)).coerceAtMost(CATALOG_RETRY_MAX_DELAY_MS)
@@ -464,6 +496,14 @@ internal fun shouldRetryCatalogLoad(
     loadFailed: Boolean = false,
 ): Boolean = signedIn && loadAttempted && (loadFailed || !hasGames) && !loadInFlight && !streamActive
 
+internal fun OpenNowUiState.sessionForStop(): SessionInfo? = recoveringSession ?: streamSession
+
+internal fun OpenNowUiState.withActiveSessionLookup(result: Result<ActiveSessionInfo?>): OpenNowUiState {
+    // Only a successful, empty response establishes that Resume should disappear.
+    if (streamStatus != "idle" || result.isFailure) return this
+    return copy(activeSession = result.getOrNull())
+}
+
 internal fun OpenNowUiState.isNativeStreamReady(): Boolean =
     streamStatus in setOf("connecting", "streaming") &&
         streamSession?.isReadyForStream() == true
@@ -531,6 +571,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         diagnosticsSink = { response -> recordSessionDiagnosticResponse(response) },
         isAndroidTv = isAndroidTvProfile(application),
     )
+    private val adPolicies = OpenNowAdPolicyRepository(http)
     private val appMessages = AppMessageRepository(application, http)
     private var appMessageCheckAt = 0L
     private val appMessageMutex = Mutex()
@@ -551,7 +592,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     private var latestStreamRuntimeStats: TimedStreamRuntimeStats? = null
     private var streamReportLaunchProfile: StreamReportLaunchProfile? = null
     private val diagnosticStreamHistory = DiagnosticStreamHistory()
-    @Volatile private var lastCompletedStreamDiagnostics: JsonObject? = null
+    @Volatile private var lastCompletedStreamDiagnostics: Lazy<JsonObject>? = null
     @Volatile private var lastDiagnosticSession: SessionInfo? = null
     @Volatile private var lastDiagnosticSessionReport: SessionReport? = null
     @Volatile private var streamSessionReportAccumulator: StreamSessionReportAccumulator? = null
@@ -607,8 +648,9 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             librarySortId = initialSettings.librarySortId,
             libraryFilterIds = initialSettings.libraryFilterIds,
             androidTvProfile = androidTvProfile,
+            adPolicy = null, // Wait for the first bounded check before loading an ad.
             appearanceCustomizationUnlocked = monetizationPreferences.customizationUnlocked,
-            supportNoticeDismissed = monetizationPreferences.supportNoticeDismissed,
+            supportNoticeDismissed = !ADS_ENABLED || monetizationPreferences.supportNoticeDismissed,
             androidUpdate = appUpdater.state.value,
             dismissedAndroidUpdateNoticeKey = androidUpdateNoticeStore.dismissedKey(),
             queuedGameKeys = queuedGameStore.load(),
@@ -616,12 +658,18 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         ),
     )
     val state: StateFlow<OpenNowUiState> = _state.asStateFlow()
+    private val _queueWait = MutableStateFlow<QueueWaitUpdate?>(null)
+    internal val queueWait = _queueWait.asStateFlow()
 
-    private val boosteroid: BoosteroidIntegration? = createBoosteroidIntegration(application, viewModelScope)
-    internal val screenState: StateFlow<OpenNowUiState> = boosteroid?.let { service ->
-        combine(state, service.presentation, OpenNowUiState::withBoosteroidPresentation)
+    private val retainedPartnerFailure by lazy { diagnosticHistoryStore.lastPartnerFailure() }
+    private val latestPartnerFailure = MutableStateFlow<PreviousDiagnosticSnapshot?>(null)
+    private val partners = createPartners(application, viewModelScope, ::recordPartnerEvent)
+    private val partner get() = partners.firstOrNull { it.active }
+    private fun partnerFor(game: GameInfo) = partner?.takeIf { it.providerCode == game.partnerCode }
+
+    internal val screenState: StateFlow<OpenNowUiState> = if (partners.isEmpty()) state else
+        combine(state, combine(partners.map { it.presentation }) { it }, OpenNowUiState::withPartners)
             .stateIn(viewModelScope, SharingStarted.Eagerly, state.value)
-    } ?: state
 
     private var gamesJob: Job? = null
     private var gameDetailsJob: Job? = null
@@ -726,6 +774,12 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         initialize()
     }
 
+    internal suspend fun monitorAdPolicy() {
+        adPolicies.monitor { policy, id ->
+            _state.update { it.copy(adPolicy = policy, adSupportId = id) }
+        }
+    }
+
     suspend fun checkAppMessage() {
         if (state.value.isAndroidUpdateCheckBlockedByStream()) return
         if (!appMessageMutex.tryLock()) return
@@ -759,7 +813,23 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun recordPartnerEvent(provider: String, message: String, failed: Boolean) {
+        recordDebugEvent(provider, message)
+        if (failed) latestPartnerFailure.value = PreviousDiagnosticSnapshot(
+            System.currentTimeMillis(), "build=${BuildConfig.VERSION_CODE} [$provider] $message",
+        )
+    }
+
     private fun startDiagnosticSnapshotPersistence() {
+        if (partners.isNotEmpty()) viewModelScope.launch(Dispatchers.IO) {
+            openNowApplication.awaitDiagnosticsReady()
+            latestPartnerFailure.collect { failure ->
+                if (failure == null) return@collect
+                runCatching { diagnosticHistoryStore.savePartnerFailure(failure.capturedAtEpochMs, failure.text) }
+                    .onFailure { Log.w(OPENNOW_DEBUG_LOG_TAG, "Could not persist provider failure") }
+                delay(2_000L) // StateFlow conflates bursts to the most recent failure.
+            }
+        }
         viewModelScope.launch {
             state
                 .map(::hasStreamDiagnosticActivity)
@@ -784,6 +854,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
 
     private fun startStreamDiagnosticCheckpoints() {
         viewModelScope.launch(Dispatchers.IO) {
+            openNowApplication.awaitDiagnosticsReady()
             var wasActive = false
             state.map(::hasStreamDiagnosticActivity).distinctUntilChanged().collectLatest { active ->
                 if (!active && !wasActive) return@collectLatest
@@ -827,8 +898,9 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
 
     private suspend fun persistCurrentDiagnosticSnapshot() {
         withContext(Dispatchers.IO) {
+            openNowApplication.awaitDiagnosticsReady()
             runCatching {
-                val current = currentDebugLogText()
+                val current = currentDebugLogText(forHistory = true)
                 diagnosticHistoryStore.saveCurrent(current)
             }
                 .onFailure { error ->
@@ -1033,7 +1105,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                     authSession = activeSession,
                     savedAccounts = authStore.state.value.sessions.map { session -> session.toSavedAccount() },
                     initializing = false,
-                    launchPhase = "",
+                    launchPhase = if (it.streamStatus == "idle") "" else it.launchPhase,
                     // refreshAfterAuth runs on the next line, so the Store is about to load. Carrying
                     // a stale false in here renders the empty state over a fetch that is starting.
                     loadingGames = activeSession != null,
@@ -1129,10 +1201,6 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun scheduleCatalogRetry() {
-        if (catalogRetryAttempt >= CATALOG_RETRY_MAX_ATTEMPTS) {
-            recordDebugEvent("catalog", "Catalog retries exhausted after $catalogRetryAttempt attempts")
-            return
-        }
         val delayMs = catalogRetryDelayMs(catalogRetryAttempt)
         catalogRetryAttempt += 1
         recordDebugEvent("catalog", "Scheduling catalog retry attempt=$catalogRetryAttempt inMs=$delayMs")
@@ -1214,6 +1282,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                     loading = false,
                     bugs = if (loadMore) (it.publishedBugs.bugs + page.bugs).distinctBy(AndroidPublishedBug::id) else page.bugs,
                     nextCursor = page.nextCursor,
+                    lastRefreshElapsedMs = SystemClock.elapsedRealtime(),
                 )) }
             } catch (error: CancellationException) {
                 throw error
@@ -1263,6 +1332,32 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private var openReportJob: Job? = null
+
+    fun openBugReportReply(reportId: String) {
+        openReportJob?.cancel()
+        openReportJob = viewModelScope.launch {
+            // Never navigate away from a game in progress for a notification tap.
+            screenState.first { it.hasCloudAccount && it.page != AppPage.Stream }
+            _state.update {
+                it.copy(
+                    page = AppPage.Settings,
+                    selectedGame = null,
+                    settingsRouteTarget = SettingsRouteTarget.BugReports,
+                    bugReportThreads = it.bugReportThreads.copy(requestedReportId = reportId),
+                )
+            }
+            refreshBugReportThreads()
+        }
+    }
+
+    fun consumeBugReportReply(reportId: String) {
+        _state.update {
+            if (it.bugReportThreads.requestedReportId != reportId) it
+            else it.copy(bugReportThreads = it.bugReportThreads.copy(requestedReportId = null))
+        }
+    }
+
     fun refreshBugReportThreads() {
         val threadState = state.value.bugReportThreads
         // A refresh used to replace the state while a reply was in flight, re-enabling the Send
@@ -1283,10 +1378,12 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                     http = http,
                     reporterId = androidBugReportReporterId(authStore.stableDeviceId()),
                 )
+                openNowApplication.bugReportReplies.sync(reports)
                 _state.update {
                     it.copy(
                         bugReportThreads = it.bugReportThreads.copy(
                             loading = false,
+                            lastRefreshElapsedMs = SystemClock.elapsedRealtime(),
                             reports = reports,
                             error = null,
                             errorReportId = null,
@@ -1349,6 +1446,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                     comment = comment,
                     files = replyFiles,
                 )
+                openNowApplication.bugReportReplies.sync(listOf(updated))
                 _state.update { current ->
                     val reports = current.bugReportThreads.reports
                         .map { if (it.id == updated.id) updated else it }
@@ -1400,9 +1498,12 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 val reporterId = androidBugReportReporterId(authStore.stableDeviceId())
                 val updated = if (delete) {
                     deleteAndroidBugReport(http, reporterId, reportId)
+                    openNowApplication.bugReportReplies.removed(reportId)
                     null
                 } else {
-                    closeAndroidBugReport(http, reporterId, reportId)
+                    closeAndroidBugReport(http, reporterId, reportId).also {
+                        openNowApplication.bugReportReplies.sync(listOf(it))
+                    }
                 }
                 _state.update { current ->
                     val reports = if (delete) current.bugReportThreads.reports.filterNot { it.id == reportId }
@@ -1487,6 +1588,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                         details = details,
                     ),
                 )
+                openNowApplication.bugReportReplies.submitted(receipt.reference)
                 recordDebugEvent(
                     "bug-report",
                     "PrintedWaste bug report submitted knownIssueOverride=${knownIssueOverrideKey ?: "none"}",
@@ -1637,7 +1739,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun playOnLocalTv(game: GameInfo) {
-        if (boosteroid?.active == true || game.isBoosteroidGame) return
+        if (partner != null || game.isPartnerGame) return
         if (state.value.androidTvProfile) return
         localTvConnector.sendLaunch(gameTrackingKey(game), game.title)
     }
@@ -1749,7 +1851,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             it.copy(diagnosticShare = DiagnosticShareState(uploading = true))
         }
         viewModelScope.launch {
-            val snapshot = state.value
+            val snapshot = screenState.value
             runCatching {
                 // Exporting the log already uses a worker, but its continuation returns to Main.
                 // Header redaction and the final full-payload scan must stay off Main as well.
@@ -1798,9 +1900,9 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             .distinct()
             .joinToString(" ")
         val accountType = snapshot.subscriptionInfo?.membershipTier
-            ?: snapshot.authSession?.user?.membershipTier
+            ?: snapshot.activeCloudAccount?.membershipTier
             ?: "Unknown"
-        val provider = snapshot.authSession?.provider?.displayName?.takeIf { it.isNotBlank() } ?: "Unknown"
+        val provider = snapshot.authSession?.provider?.displayName?.takeIf { it.isNotBlank() } ?: snapshot.activeCloudAccount?.providerCode ?: "Unknown"
         return buildString {
             appendLine("OpenNOW Android ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
             appendLine("Client: ${if (snapshot.androidTvProfile) "Android TV" else "Android mobile"}")
@@ -1817,7 +1919,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             it.copy(
                 page = AppPage.Settings,
                 selectedGame = null,
-                settingsRouteTarget = SettingsRouteTarget.General,
+                settingsRouteTarget = SettingsRouteTarget.Updates,
             )
         }
     }
@@ -1833,30 +1935,42 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun canSwitchCloudAccount(): Boolean =
-        boosteroid?.busy != true && !screenState.value.isAndroidUpdateCheckBlockedByStream() &&
+        partners.none { it.busy } && !screenState.value.isAndroidUpdateCheckBlockedByStream() &&
             !state.value.isAndroidUpdateCheckBlockedByStream() &&
             launchJob?.isActive != true && printedWasteLoadJob?.isActive != true &&
             state.value.pendingPrintedWasteGame == null && state.value.pendingStoreChoiceGame == null &&
             state.value.pendingBatteryOptimizationLaunch == null && state.value.pendingLaunchRecovery == null &&
             state.value.pendingMembershipNotice == null && state.value.activeSessionDecision == null
 
-    internal fun signInToBoosteroid() {
+    internal fun signInToBoosteroid() = signInToPartner(BOOSTEROID_PROVIDER_CODE)
+
+    private fun signInToPartner(code: String) {
+        val next = partners.firstOrNull { it.providerCode == code } ?: return
         if (!canSwitchCloudAccount()) return
         cancelLogin()
         _state.update { it.copy(selectedGame = null, selectedGameRail = null, error = null) }
-        boosteroid?.signInOrSwitch()
+        partner?.takeUnless { it === next }?.switchAway()
+        next.signInOrSwitch()
     }
 
-    internal fun cancelBoosteroidSignIn() { boosteroid?.cancelSignIn() }
+    internal fun cancelPartnerSignIn() { partners.forEach { it.cancelSignIn() } }
 
-    internal fun dismissBoosteroidError() { boosteroid?.dismissError() }
+    internal fun selectXboxRouting(routing: XboxRouting) {
+        if (!canSwitchCloudAccount()) return
+        val xbox = partners.firstOrNull { it.providerCode == XBOX_PROVIDER_CODE } ?: return
+        xbox.dismissError()
+        xbox.selectXboxRouting(routing)
+        if (xbox.active) xbox.refresh() else xbox.signInOrSwitch()
+    }
+
+    internal fun dismissPartnerError() { partners.forEach { it.dismissError() } }
 
     internal fun switchCloudAccount(account: SavedAccount) {
         if (!canSwitchCloudAccount()) return
-        if (account.providerCode == BOOSTEROID_PROVIDER_CODE) {
-            signInToBoosteroid()
+        if (partners.any { it.providerCode == account.providerCode }) {
+            signInToPartner(account.providerCode)
         } else {
-            boosteroid?.switchAway()
+            partner?.switchAway()
             clearSelectedGame()
             if (state.value.authSession?.user?.userId != account.userId) switchAccount(account.userId)
         }
@@ -1864,10 +1978,10 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
 
     internal fun addCloudAccount(provider: LoginProvider) {
         if (!canSwitchCloudAccount()) return
-        if (provider.code == BOOSTEROID_PROVIDER_CODE) {
-            signInToBoosteroid()
+        if (partners.any { it.providerCode == provider.code }) {
+            signInToPartner(provider.code)
         } else {
-            boosteroid?.switchAway()
+            partner?.switchAway()
             selectProvider(provider)
             login(provider)
         }
@@ -1875,32 +1989,32 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
 
     internal fun signOutCloudAccount() {
         if (!canSwitchCloudAccount()) return
-        if (boosteroid?.active == true) boosteroid.signOut() else logout()
+        partner?.signOut() ?: logout()
     }
 
     internal fun signOutAllCloudAccounts() {
         if (!canSwitchCloudAccount()) return
-        boosteroid?.signOut()
+        partners.forEach { it.signOut() }
         logoutAll()
     }
 
-    internal fun addBoosteroidLibraryGame(game: GameInfo) {
-        if (boosteroid?.active == true && game.isBoosteroidGame) boosteroid.setInstalled(game, true)
+    internal fun addPartnerLibraryGame(game: GameInfo) {
+        partnerFor(game)?.setInstalled(game, true)
     }
 
-    internal fun syncBoosteroidLibrary(platform: String) {
-        if (boosteroid?.active == true) boosteroid.syncLibrary(platform)
+    internal fun syncPartnerLibrary(platform: String) {
+        partner?.syncLibrary(platform)
     }
 
-    internal fun dispatchBoosteroidKey(event: KeyEvent): Boolean = boosteroid?.dispatchKey(event) == true
+    internal fun dispatchPartnerKey(event: KeyEvent): Boolean = partner?.dispatchKey(event) == true
 
-    internal fun dispatchBoosteroidMotion(event: MotionEvent): Boolean = boosteroid?.dispatchMotion(event) == true
+    internal fun dispatchPartnerMotion(event: MotionEvent): Boolean = partner?.dispatchMotion(event) == true
 
-    internal fun releaseBoosteroidInput() { boosteroid?.releaseInput() }
+    internal fun releasePartnerInput() { partner?.releaseInput() }
 
     @Composable
-    internal fun BoosteroidStream(state: OpenNowUiState) {
-        boosteroid?.Stream(state, this)
+    internal fun PartnerStream(state: OpenNowUiState) {
+        partner?.Stream(state, this)
     }
 
     fun openStreamSettings() {
@@ -1985,20 +2099,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 val serverUrl = state.value.settings.chizuiLoginUrl
                 authRepository.loginWithChizui(serverUrl, promptSelectAccount)
             }
-                .onSuccess { session ->
-                    _state.update {
-                        it.copy(
-                            authSession = session,
-                            selectedProvider = session.provider,
-                            savedAccounts = authStore.state.value.sessions.map { saved -> saved.toSavedAccount() },
-                            launchPhase = "",
-                            deviceLoginPrompt = null,
-                            error = null,
-                            page = defaultLaunchAppPage(),
-                        )
-                    }
-                    refreshAfterAuth(session)
-                }
+                .onSuccess { session -> completeLogin(session) }
                 .onFailure { error ->
                     if (error is CancellationException) return@onFailure
                     _state.update { it.copy(error = error.message ?: "ChizuiLogin failed", launchPhase = "", deviceLoginPrompt = null) }
@@ -2277,7 +2378,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun refreshGames() {
-        if (boosteroid?.active == true) return boosteroid.refresh()
+        partner?.let { return it.refresh() }
         val session = state.value.authSession ?: return
         catalogRetryJob?.cancel()
         catalogRetryAttempt = 0
@@ -2287,7 +2388,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setCatalogSearch(query: String) {
-        if (boosteroid?.active == true) return boosteroid.search(query)
+        partner?.let { return it.search(query) }
         _state.update { it.copy(catalogSearch = query, catalogQueryLoading = true) }
         refreshCatalogDebounced(debounceSearch = true)
     }
@@ -2318,14 +2419,14 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setCatalogSort(sortId: String) {
-        if (boosteroid?.active == true) return
+        if (partner != null) return
         _state.update { it.copy(catalogSortId = sortId, catalogQueryLoading = true) }
         settingsStore.update { it.copy(catalogSortId = sortId) }
         refreshCatalogDebounced()
     }
 
     fun toggleCatalogFilter(filterId: String) {
-        if (boosteroid?.active == true) return
+        if (partner != null) return
         val nextFilters = state.value.catalogFilterIds.let { current ->
             if (filterId in current) current - filterId else current + filterId
         }
@@ -2335,18 +2436,18 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun clearCatalogFilters() {
-        if (boosteroid?.active == true) return
+        if (partner != null) return
         _state.update { it.copy(catalogFilterIds = emptyList(), catalogQueryLoading = true) }
         settingsStore.update { it.copy(catalogFilterIds = emptyList()) }
         refreshCatalogDebounced()
     }
 
     fun selectGame(game: GameInfo, sourceRail: StorePersonalRail? = null) {
-        if (game.isBoosteroidGame) {
-            if (boosteroid?.active == true) boosteroid.selectGame(game)
+        if (game.isPartnerGame) {
+            partnerFor(game)?.selectGame(game)
             return
         }
-        if (boosteroid?.active == true) return
+        if (partner != null) return
         gameDetailsJob?.cancel()
         _state.update { it.copy(selectedGame = game, selectedGameRail = sourceRail) }
         if (!shouldHydrateGameDetails(game)) return
@@ -2389,18 +2490,18 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun clearSelectedGame() {
-        if (boosteroid?.active == true) return boosteroid.selectGame(null)
+        partner?.let { return it.selectGame(null) }
         gameDetailsJob?.cancel()
         gameDetailsJob = null
         _state.update { it.copy(selectedGame = null, selectedGameRail = null) }
     }
 
     fun removeLibraryGame(game: GameInfo) {
-        if (game.isBoosteroidGame) {
-            if (boosteroid?.active == true) boosteroid.setInstalled(game, false)
+        if (game.isPartnerGame) {
+            partnerFor(game)?.setInstalled(game, false)
             return
         }
-        if (boosteroid?.active == true) return
+        if (partner != null) return
         val session = state.value.authSession ?: return
         val variantIds = game.variants.filter(::isOwnedGameVariant).map { it.id }.filter { it.isNotBlank() }.distinct()
         if (variantIds.isEmpty() || state.value.removingLibraryGameId != null) return
@@ -2483,12 +2584,20 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     fun updateSettings(next: AppSettings) {
         val current = settingsStore.settings.value
         val allowed = keepLockedAppearance(next.copy(gameTouchLayouts = current.gameTouchLayouts), current)
-        if (boosteroid?.active == true) {
-            if (allowed.stream != screenState.value.settings.stream) boosteroid.updateStreamSettings(allowed.stream)
+        if (partner != null) {
+            if (allowed.stream != screenState.value.settings.stream) partner?.updateStreamSettings(allowed.stream)
             settingsStore.replace(allowed.copy(stream = current.stream, streamPreset = current.streamPreset))
         } else {
             settingsStore.replace(allowed)
         }
+    }
+
+    internal fun setXboxScreenFit(mode: XboxScreenFit) {
+        settingsStore.update { it.copy(xboxScreenFit = mode) }
+    }
+
+    internal fun setXboxTouchControls(visible: Boolean) {
+        settingsStore.update { it.copy(xboxTouchControls = visible) }
     }
 
     internal fun setStretchStreamToFit(enabled: Boolean) {
@@ -2528,7 +2637,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun keepLockedAppearance(next: AppSettings, current: AppSettings): AppSettings =
-        if (androidTvProfile || monetizationPreferences.customizationUnlocked) next else next.withAppearanceFrom(current)
+        if (state.value.canCustomizeAppearance) next else next.withAppearanceFrom(current)
 
     suspend fun restoreSettingsBackup(next: AppSettings): Boolean =
         settingsStore.restore(keepLockedAppearance(next, settingsStore.settings.value))
@@ -2645,8 +2754,19 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         appUpdater.markCheckDeferredForStreaming()
     }
 
+    internal suspend fun testNetwork(
+        includeSpeed: Boolean,
+        onStep: (NetworkTestStep) -> Unit,
+    ): NetworkTestResult {
+        val current = state.value
+        val session = current.authSession
+        val provider = session?.provider ?: current.selectedProvider
+        val token = session?.tokens?.let { it.idToken ?: it.accessToken }
+        return testGfnNetwork(getApplication(), provider, token, serverInfoRepository, includeSpeed, onStep)
+    }
+
     fun refreshSettings() {
-        if (boosteroid?.active == true) return boosteroid.refresh()
+        partner?.let { return it.refresh() }
         if (settingsRefreshJob?.isActive == true) return
         settingsRefreshJob = viewModelScope.launch {
             _state.update { it.copy(settingsRefreshing = true, error = null) }
@@ -2779,10 +2899,9 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             persistSubscriptionTier(session, fetchedSubscription)
             val fetchedRegions = regions.await()
             _state.update { current ->
+                if (!current.authSession.isSameAuthAccount(session)) return@update current
                 current.copy(
-                    authSession = current.authSession?.let { active ->
-                        if (active.isSameAuthAccount(session)) active.withSubscriptionTier(fetchedSubscription) else active
-                    },
+                    authSession = current.authSession?.withSubscriptionTier(fetchedSubscription),
                     savedAccounts = savedAccountsSnapshot(),
                     subscriptionInfo = fetchedSubscription
                         ?: current.subscriptionInfo
@@ -2828,7 +2947,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         return latestSession.tokens.idToken ?: latestSession.tokens.accessToken
     }
 
-    private suspend fun launchAuthToken(expected: AuthSession): String {
+    private suspend fun launchAuthSession(expected: AuthSession): AuthSession {
         val refreshed = authSessionForLaunch(
             expected = expected,
             load = { authStore.reload(); authStore.activeSession() },
@@ -2839,7 +2958,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             "The signed-in account changed. Start the game again."
         }
         _state.update { it.copy(authSession = current.copy(tokens = refreshed.tokens), savedAccounts = savedAccountsSnapshot()) }
-        return refreshed.tokens.idToken ?: refreshed.tokens.accessToken
+        return refreshed
     }
 
     private fun refreshAccountConnectorsAfterLinking(
@@ -2910,19 +3029,19 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
 
     /** Recording preferences do not change the selected streaming preset or live transport. */
     fun updateRecordingSettings(transform: (StreamSettings) -> StreamSettings) {
-        if (boosteroid?.active == true) return
+        if (partner != null) return
         settingsStore.update { current ->
             current.copy(stream = transform(current.stream))
         }
     }
 
     fun updateGameLanguage(language: String) {
-        if (boosteroid?.active == true) return
+        if (partner != null) return
         settingsStore.update { current -> current.copy(stream = current.stream.copy(gameLanguage = language)) }
     }
 
     fun updateStreamSettings(transform: (StreamSettings) -> StreamSettings) {
-        if (boosteroid?.active == true) return boosteroid.updateStreamSettings(transform(screenState.value.settings.stream))
+        partner?.let { return it.updateStreamSettings(transform(screenState.value.settings.stream)) }
         val snapshot = state.value
         settingsStore.update {
             it.copy(
@@ -2935,20 +3054,32 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    internal fun setHdrEnabled(enabled: Boolean) {
+        if (partner != null) return
+        val snapshot = state.value
+        if (enabled && !hasHdrStreamingPlan(snapshot.subscriptionInfo, snapshot.authSession?.user?.membershipTier)) return
+        settingsStore.update { it.selectingHdr(enabled) }
+    }
+
     fun updateVideoOutput(output: StreamVideoOutput) {
-        if (boosteroid?.active == true) return
+        if (partner != null) return
         settingsStore.update { current -> current.copy(stream = current.stream.copy(videoOutput = output)) }
     }
 
+    internal fun updateDlssOverrides(transform: (DlssOverrides) -> DlssOverrides) {
+        if (partner != null) return
+        settingsStore.update { current -> current.copy(dlssOverrides = transform(current.dlssOverrides)) }
+    }
+
     fun updateDynamicNetworkAdjustment(enabled: Boolean) {
-        if (boosteroid?.active == true) return
+        if (partner != null) return
         settingsStore.update { current ->
             current.copy(stream = current.stream.copy(experimentalDynamicNetworkAdjustment = enabled))
         }
     }
 
     fun updateDynamicMinimumBitrate(mbps: Int) {
-        if (boosteroid?.active == true) return
+        if (partner != null) return
         settingsStore.update { current ->
             current.copy(stream = current.stream.copy(experimentalDynamicMinimumBitrateMbps = mbps))
         }
@@ -2956,14 +3087,14 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
 
     fun applyStreamPreset(preset: StreamPreset) {
         val snapshot = state.value
-        if (boosteroid?.active == true) {
+        if (partner != null) {
             val stream = screenState.value.settings.stream
             val next = if (preset == StreamPreset.Recommended) {
                 (deviceRecommendation ?: recommendedAndroidStreamProfile(getApplication(), snapshot.codecReport)).stream
             } else {
                 stream.applyingStreamPreset(preset)
             }
-            boosteroid.updateStreamSettings(next)
+            partner?.updateStreamSettings(next)
             return
         }
         settingsStore.update { settings ->
@@ -3072,7 +3203,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun chooseStore(game: GameInfo) {
-        if (boosteroid?.active == true || game.isBoosteroidGame) return play(game)
+        if (partner != null || game.isPartnerGame) return play(game)
         val launchVariants = launchableGameVariants(game.variants)
         if (launchVariants.size > 1) {
             _state.update { it.copy(pendingStoreChoiceGame = game, selectedGame = null, error = null) }
@@ -3095,11 +3226,11 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         skipBatteryOptimizationPrompt: Boolean = false,
         streamSettingsOverride: StreamSettings? = null,
     ) {
-        if (game.isBoosteroidGame) {
-            if (boosteroid?.active == true) boosteroid.play(game, screenState.value.settings.stream)
+        if (game.isPartnerGame) {
+            partnerFor(game)?.play(game, screenState.value.settings.stream)
             return
         }
-        if (boosteroid?.active == true) return
+        if (partner != null) return
         if (state.value.streamStatus == "stopping") return
         if (launchJob?.isActive == true || printedWasteLoadJob?.isActive == true) {
             recordDebugEvent("launch", "Ignored play request while another launch is active game=${game.title}")
@@ -3206,22 +3337,22 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             }
             awaitDeviceCapabilityProbe()
             val requestedSettings = streamSettingsOverride ?: streamSettingsBeforeDeviceAdjustment()
-            var settings = requestedSettings.adjustedForDevice(state.value.codecReport)
+            var settings = requestedSettings.adjustedForDevice(state.value.codecReport).validatedForHdrLaunch()
             prepareSessionReport(
                 gameTitle = game.title,
                 selectedSettings = state.value.settings.stream,
                 eligibleSettings = requestedSettings,
                 initialSettings = settings,
             )
-            var baseUrl = streamingBaseUrlOverride ?: effectiveStreamingBaseUrl()
-            val manuallySelectedServer = manuallySelectedServerForReport(
+            var baseUrl = auth.provider.streamingBaseForLaunch(state.value.settings.stream.region, streamingBaseUrlOverride)
+            val manuallySelectedServer = auth.provider.supportsRegionSelection && manuallySelectedServerForReport(
                 streamingBaseUrlOverride = streamingBaseUrlOverride,
                 configuredRegion = requestedSettings.region,
             )
             pendingActiveSessionLaunch = null
             recordDebugEvent(
                 "launch",
-                "Starting launch game=${game.title} base=${hostForDebug(baseUrl)} settings=${settings.debugSummary()} override=${streamingBaseUrlOverride != null}",
+                "Starting launch game=${game.title} base=${hostForDebug(baseUrl)} settings=${settings.debugSummary()} override=${auth.provider.supportsRegionSelection && !streamingBaseUrlOverride.isNullOrBlank()}",
             )
             recordQueuedGame(game)
             _state.update {
@@ -3249,7 +3380,8 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
             runCatching {
-                val token = launchAuthToken(auth)
+                val launchAuth = launchAuthSession(auth)
+                val token = launchAuth.gfnRequestToken()
                 val requestedVariantId = game.variants.getOrNull(game.selectedVariantIndex)?.id
                     ?: game.variants.firstOrNull()?.id
                 var launchGame = game
@@ -3348,9 +3480,10 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                     settings = settings,
                     accountLinked = accountLinked,
                     appLaunchMode = appLaunchModeFor(launchGame, settings),
+                    dlssOverrides = dlssRequestFor(auth),
                 )
                 recordDebugEvent("queue", "Created session ${created.debugSummary()}")
-                pollUntilReady(token, created, settings)
+                pollUntilReady(launchAuth, created, settings)
             }.onSuccess { readySession ->
                 if (readySession == null) return@onSuccess
                 markSessionReadyForNativeStream(readySession, settings)
@@ -3439,7 +3572,15 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun markSessionReadyForNativeStream(readySession: SessionInfo, settings: StreamSettings) {
+    private fun StreamSettings.forReadySession(session: SessionInfo): StreamSettings {
+        val mode = state.value.streamInputModeAtLaunch
+        val settings = (if (mode != null) forStreamInputMode(mode) else this).forNegotiatedHdr(session)
+        if (hdrEnabled && !settings.hdrEnabled) recordDebugEvent("stream", "HDR unavailable for this session, using SDR")
+        return settings
+    }
+
+    private fun markSessionReadyForNativeStream(readySession: SessionInfo, requested: StreamSettings) {
+        val settings = requested.forReadySession(readySession)
         val anchoredSession = readySession.withSessionTimerAnchor()
         if (streamReportLaunchProfile == null) {
             prepareSessionReport(
@@ -3542,30 +3683,35 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         if (history.samples.isEmpty()) return
         val snapshot = state.value
         val anchor = DiagnosticTimeAnchor(capturedAtMs, SystemClock.elapsedRealtime())
-        val retained = buildJsonObject {
-            put("capturedAt", diagnosticTimestamp(capturedAtMs))
-            put("capturedAtEpochMs", capturedAtMs)
-            put("lastSampleCapturedAtEpochMs", history.samples.last().capturedAtEpochMs)
-            put("game", snapshot.streamGame?.title ?: report?.gameTitle ?: streamReportLaunchProfile?.gameTitle)
-            (snapshot.streamSession ?: lastDiagnosticSession)?.let { put("session", OpenNowJson.encodeToJsonElement(it)) }
-            (snapshot.activeStreamSettings ?: streamReportLaunchProfile?.initialSettings)?.let {
-                put("settings", OpenNowJson.encodeToJsonElement(it))
+        val game = snapshot.streamGame?.title ?: report?.gameTitle ?: streamReportLaunchProfile?.gameTitle
+        val session = snapshot.streamSession ?: lastDiagnosticSession
+        val settings = snapshot.activeStreamSettings ?: streamReportLaunchProfile?.initialSettings
+        val input = NativeInputDiagnostics.capture()
+        val retained = lazy {
+            buildJsonObject {
+                put("capturedAt", diagnosticTimestamp(capturedAtMs))
+                put("capturedAtEpochMs", capturedAtMs)
+                put("lastSampleCapturedAtEpochMs", history.samples.last().capturedAtEpochMs)
+                put("game", game)
+                session?.let { put("session", OpenNowJson.encodeToJsonElement(it)) }
+                settings?.let { put("settings", OpenNowJson.encodeToJsonElement(it)) }
+                put("samples", OpenNowJson.encodeToJsonElement(history.samples))
+                put("totalSamples", history.totalSamples)
+                put("evictedSamples", history.evictedSamples)
+                report?.let { put("sessionReport", OpenNowJson.encodeToJsonElement(it)) }
+                put("input", input.toJson(anchor))
             }
-            put("samples", OpenNowJson.encodeToJsonElement(history.samples))
-            put("totalSamples", history.totalSamples)
-            put("evictedSamples", history.evictedSamples)
-            report?.let { put("sessionReport", OpenNowJson.encodeToJsonElement(it)) }
-            put("input", NativeInputDiagnostics.capture().toJson(anchor))
         }
         lastCompletedStreamDiagnostics = retained
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { diagnosticHistoryStore.saveLastStream(capturedAtMs, retained) }
+            openNowApplication.awaitDiagnosticsReady()
+            runCatching { diagnosticHistoryStore.saveLastStream(capturedAtMs, retained.value) }
                 .onFailure { error -> Log.w(OPENNOW_DEBUG_LOG_TAG, "Could not retain last stream diagnostics", error) }
         }
     }
 
     fun stopStream(origin: StreamStopOrigin) {
-        if (boosteroid?.active == true) return boosteroid.stop()
+        partner?.let { return it.stop() }
         val beforeStop = state.value
         if (beforeStop.streamStatus == "stopping") return
         streamSessionRecoveryTracker.reset()
@@ -3587,7 +3733,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             val auth = state.value.authSession
             val snapshot = state.value
             val returnPage = snapshot.streamReturnPage ?: AppPage.Home
-            val session = snapshot.streamSession
+            val session = beforeStop.sessionForStop()
             val streamSettings = snapshot.activeStreamSettings ?: effectiveStreamSettings()
             if (auth != null && session != null) {
                 recordDebugEvent("stream", "Cloud stop request started origin=$origin session=${session.shortDebugId()}")
@@ -3619,6 +3765,8 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             _state.update {
                 it.copy(
                     streamSession = null,
+                    recoveringSession = null,
+                    activeSession = null,
                     activeStreamSettings = null,
                     streamInputModeAtLaunch = null,
                     streamGame = null,
@@ -3650,6 +3798,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun minimizeStreamLaunch() {
+        partner?.let { return it.setLaunchMinimized(true) }
         recordDebugEvent("queue", "Minimize launch requested status=${state.value.streamStatus} phase=${state.value.launchPhase}")
         _state.update { current ->
             if (!canMinimizeStreamLaunch(current.streamStatus, current.streamSession?.isReadyForStream() == true)) {
@@ -3661,6 +3810,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun restoreStreamLaunch() {
+        partner?.let { return it.setLaunchMinimized(false) }
         recordDebugEvent("queue", "Restore launch requested status=${state.value.streamStatus} phase=${state.value.launchPhase}")
         _state.update { current ->
             if (current.streamStatus == "idle") current else current.copy(streamLaunchMinimized = false, page = AppPage.Stream)
@@ -3727,7 +3877,8 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             }
             var settings = pending.settings
             runCatching {
-                val token = launchAuthToken(auth)
+                val launchAuth = launchAuthSession(auth)
+                val token = launchAuth.gfnRequestToken()
                 settings = prepareNewSessionInput(pending.game, settings)
                 val appLaunchMode = appLaunchModeFor(pending.game, settings)
                 runCatching { sessionRepository.stopActiveSession(token, pending.activeSession, pending.settings) }
@@ -3739,16 +3890,17 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 _state.update { it.copy(activeSession = null, launchPhase = "Creating session") }
                 val created = sessionRepository.createSession(
                     token = token,
-                    streamingBaseUrl = pending.baseUrl,
+                    streamingBaseUrl = auth.provider.streamingBaseForLaunch(pending.baseUrl),
                     appId = pending.launchAppId,
                     internalTitle = pending.game.title,
                     zone = "prod",
                     settings = settings,
                     accountLinked = pending.accountLinked,
                     appLaunchMode = appLaunchMode,
+                    dlssOverrides = dlssRequestFor(auth),
                 )
                 recordDebugEvent("queue", "Created replacement session ${created.debugSummary()}")
-                pollUntilReady(token, created, settings)
+                pollUntilReady(launchAuth, created, settings)
             }.onSuccess { readySession ->
                 markSessionReadyForNativeStream(readySession, settings)
             }.onFailure { error ->
@@ -3788,7 +3940,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun resumeActiveSession() {
-        if (boosteroid?.active == true) return boosteroid.resume(screenState.value.settings.stream)
+        partner?.let { return it.resume(screenState.value.settings.stream) }
         if (state.value.streamStatus == "stopping") return
         if (launchJob?.isActive == true) {
             recordDebugEvent("queue", "Ignored resume request while another launch is active")
@@ -3804,7 +3956,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 recordDebugEvent("queue", "Resume ignored without an auth session")
                 return@launch
             }
-            val settings = effectiveStreamSettings()
+            val settings = streamSettingsBeforeDeviceAdjustment().adjustedForDevice(state.value.codecReport)
             val baseUrl = effectiveStreamingBaseUrl(auth)
             val cachedActive = state.value.activeSession
             val returnPage = state.value.page.takeUnless { it == AppPage.Stream } ?: state.value.streamReturnPage ?: AppPage.Home
@@ -3828,7 +3980,8 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
             runCatching {
-                val token = launchAuthToken(auth)
+                val launchAuth = launchAuthSession(auth)
+                val token = launchAuth.gfnRequestToken()
                 val active = cachedActive ?: sessionRepository.getActiveSessions(token, baseUrl, settings)
                     .let { activeSessionLaunchConflict(it, launchAppId = null, settings = settings) }
                     ?: error("No active cloud session was found. Start a game to create a new one.")
@@ -3851,7 +4004,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                         launchPhase = if (active.isReadyForClaim()) "Resuming session" else loadingPhaseFor(active.toPendingSession(zone = "prod")),
                     )
                 }
-                resumeKnownActiveSession(token, active, resumeSettings, baseUrl)
+                resumeKnownActiveSession(launchAuth, active, resumeSettings, baseUrl)
             }.onSuccess { readySession ->
                 recordDebugEvent("stream", "Resume ready for native stream ${readySession.debugSummary()}")
                 markSessionReadyForNativeStream(readySession, state.value.activeStreamSettings ?: settings)
@@ -3921,8 +4074,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
             runCatching {
-                val token = launchAuthToken(auth)
-                resumeKnownActiveSession(token, pending.activeSession, resumeSettings, pending.baseUrl)
+                resumeKnownActiveSession(launchAuthSession(auth), pending.activeSession, resumeSettings, pending.baseUrl)
             }.onSuccess { readySession ->
                 recordDebugEvent("stream", "Pending resume ready for native stream ${readySession.debugSummary()}")
                 markSessionReadyForNativeStream(readySession, resumeSettings)
@@ -3994,12 +4146,27 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         launchWithPrintedWaste(null)
     }
 
+    private fun dlssRequestFor(auth: AuthSession): JsonObject? {
+        val snapshot = state.value
+        if (!snapshot.authSession.isSameAuthAccount(auth)) return null
+        return snapshot.settings.dlssOverrides.sessionRequest(snapshot.subscriptionInfo?.availableDlssOverrides(auth.user.membershipTier))
+    }
+
     private fun effectiveStreamSettings(): StreamSettings {
         return streamSettingsBeforeDeviceAdjustment().adjustedForDevice(state.value.codecReport)
             .withHdrDeviceSupport(getApplication())
     }
 
-    private fun resumeSettingsForActiveSession(active: ActiveSessionInfo, requested: StreamSettings): StreamSettings {
+    private suspend fun StreamSettings.validatedForHdrLaunch(): StreamSettings {
+        if (!hdrEnabled) return this
+        val snapshot = state.value
+        if (!snapshot.settings.nerdMode || !snapshot.settings.stream.hdrEnabled ||
+            !hasHdrStreamingPlan(snapshot.subscriptionInfo, snapshot.authSession?.user?.membershipTier)
+        ) return withoutHdrTransport()
+        return withContext(Dispatchers.Default) { withHdrDeviceSupport(getApplication()) }
+    }
+
+    private suspend fun resumeSettingsForActiveSession(active: ActiveSessionInfo, requested: StreamSettings): StreamSettings {
         val resolution = active.resolution?.takeIf { parseResolutionPixelsOrNull(it) != null }
         return requested
             .let { settings ->
@@ -4014,6 +4181,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             }
             .let { settings -> active.fps?.takeIf { it > 0 }?.let { settings.copy(fps = it) } ?: settings }
             .withCodecColorCompatibility()
+            .validatedForHdrLaunch()
     }
 
     private fun gameForActiveSession(active: ActiveSessionInfo): GameInfo? =
@@ -4378,6 +4546,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             _state.update {
                 it.copy(
                     streamSession = null,
+                    recoveringSession = previousSession,
                     activeStreamSettings = currentSettings,
                     streamStatus = "connecting",
                     launchPhase = "Recovering stream",
@@ -4402,7 +4571,9 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                         deviceId = previousSession.deviceId,
                         settings = currentSettings,
                         diagnosticOperation = "session.recovery.probe",
-                    )
+                    ).also { checked ->
+                        check(checked.sessionId == previousSession.sessionId) { "Recovery returned a different session" }
+                    }
                 }.onSuccess { probed ->
                     recordDebugEvent(
                         "recovery",
@@ -4449,21 +4620,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                         active = active,
                         baseUrl = baseUrl,
                     )
-                }.getOrNull()
-                val activeSessions = sessionRepository.getActiveSessions(token, baseUrl, currentSettings)
-                recordDebugEvent("recovery", "Recovery active sessions count=${activeSessions.size} base=${hostForDebug(baseUrl)}")
-                val readyCandidate = activeSessionRecoveryCandidate(
-                    sessions = activeSessions,
-                    previousSessionId = previousSession.sessionId,
-                    launchAppId = resolvedAppId?.toIntOrNull(),
-                    settings = currentSettings,
-                )?.takeIf { !resumeNvstAttachment || it.sessionId == previousSession.sessionId }
-                if (readyCandidate?.sessionId == previousSession.sessionId && !readyCandidate.matchesStreamSettings(currentSettings)) {
-                    recordDebugEvent(
-                        "recovery",
-                        "Reclaiming current session after local profile fallback active=${readyCandidate.debugSummary()} settings=${currentSettings.debugSummary()}",
-                    )
-                }
+                }.onFailure { if (it is CancellationException) throw it }.getOrNull()
                 val cachedCurrentSession = active?.takeIf {
                     it.sessionId == previousSession.sessionId && it.matchesStreamGeometry(currentSettings)
                 }
@@ -4473,6 +4630,31 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                         appId = resolvedAppId?.toIntOrNull() ?: active?.appId ?: 0,
                         fallbackActive = cachedCurrentSession,
                         settings = currentSettings,
+                    )
+                }
+                if (probedPreviousSession != null && probedCandidate != null &&
+                    canReuseWebRtcPeerProbe(request.mode, recoveryAttempt, previousSession.sessionId, probedPreviousSession, currentSettings)
+                ) {
+                    recordDebugEvent("recovery", "Refreshing removed peer from confirmed session ${probedPreviousSession.shortDebugId()}")
+                    return@runCatching probedPreviousSession to probedCandidate
+                }
+                val resumeWebRtc = request.mode == StreamSessionRecoveryMode.ResumeWebRtcAttachment
+                val readyCandidate = if (resumeWebRtc && probedCandidate != null) {
+                    probedCandidate
+                } else {
+                    val activeSessions = sessionRepository.getActiveSessions(token, baseUrl, currentSettings)
+                    recordDebugEvent("recovery", "Recovery active sessions count=${activeSessions.size} base=${hostForDebug(baseUrl)}")
+                    activeSessionRecoveryCandidate(
+                        sessions = activeSessions,
+                        previousSessionId = previousSession.sessionId,
+                        launchAppId = resolvedAppId?.toIntOrNull(),
+                        settings = currentSettings,
+                    )?.takeIf { request.mode == StreamSessionRecoveryMode.RefreshSession || it.sessionId == previousSession.sessionId }
+                }
+                if (readyCandidate?.sessionId == previousSession.sessionId && !readyCandidate.matchesStreamSettings(currentSettings)) {
+                    recordDebugEvent(
+                        "recovery",
+                        "Reclaiming current session after local profile fallback active=${readyCandidate.debugSummary()} settings=${currentSettings.debugSummary()}",
                     )
                 }
                 val fallbackCandidate = readyCandidate
@@ -4486,23 +4668,29 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                     ?: error("The running session could not be found anymore, so recovery was not possible.")
                 recordDebugEvent("recovery", "Claiming recovery candidate ${fallbackCandidate.debugSummary()}")
                 val readySession = claimActiveSessionOrContinuePolling(
-                    token = token,
+                    auth = auth,
                     active = fallbackCandidate,
                     settings = currentSettings,
-                    // Rejected, missing, or timed-out attachments need one ordinary resume
-                    // claim, even if GET still says ready. The gate survives client recreation.
-                    // Other recovery keeps its existing refresh-only behavior for ready sessions.
-                    recoveryMode = !resumeNvstAttachment,
+                    // A ready allocation can still have a dead media attachment.
+                    recoveryMode = !request.mode.requiresResume,
                 )
-                readySession to fallbackCandidate
+                if (resumeWebRtc) {
+                    check(readySession.sessionId == previousSession.sessionId) { "Resume returned a different session" }
+                    readySession.copy(signalingReconnect = true) to fallbackCandidate
+                } else {
+                    readySession to fallbackCandidate
+                }
             }.onSuccess { (readySession, claimedSession) ->
                 val anchoredSession = readySession.withSessionTimerAnchor()
-                recordDebugEvent("recovery", "Recovery claim ready ${anchoredSession.debugSummary()}")
+                val recoveredSettings = currentSettings.forReadySession(anchoredSession)
+                recordDebugEvent("recovery", "Recovery ready ${anchoredSession.debugSummary()}")
                 _state.update {
                     it.copy(
                         streamSession = anchoredSession,
-                        activeSession = anchoredSession.toActiveRecoverySession(claimedSession, currentSettings),
-                        activeStreamSettings = currentSettings,
+                        recoveringSession = null,
+                        streamRecoveryGeneration = it.streamRecoveryGeneration + 1,
+                        activeSession = anchoredSession.toActiveRecoverySession(claimedSession, recoveredSettings),
+                        activeStreamSettings = recoveredSettings,
                         streamStatus = "connecting",
                         launchPhase = "Reconnecting stream",
                         streamLaunchMinimized = false,
@@ -4521,6 +4709,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                         error = normalizedError,
                         pendingGfnMembershipActivation = isMissingGfnPlanError(error),
                         streamStatus = "idle",
+                        recoveringSession = null,
                         activeSession = it.activeSession?.takeUnless {
                             forgetActiveSession && it.sessionId == previousSession.sessionId
                         },
@@ -4545,9 +4734,61 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             ),
         )
 
+    internal fun launchFromGameHomeShortcut(shortcut: GameHomeShortcut) {
+        val snapshot = state.value
+        if (snapshot.streamStatus != "idle") {
+            val current = snapshot.streamGame
+            if (current != null && gameTrackingKey(current) == shortcut.gameKey &&
+                current.variants.getOrNull(current.selectedVariantIndex)?.id == shortcut.variantId
+            ) {
+                if (snapshot.streamLaunchMinimized) restoreStreamLaunch()
+                return
+            }
+        }
+
+        val context = localizedAndroidContext(getApplication())
+        if (!canSwitchCloudAccount() || snapshot.pendingGfnMembershipActivation) {
+            Toast.makeText(context, R.string.game_shortcut_launch_busy, Toast.LENGTH_LONG).show()
+            return
+        }
+
+        // The shortcut always starts a GFN game, including when another provider was last open.
+        partner?.switchAway()
+        if (snapshot.authSession == null || shouldShowSetupFlow(snapshot.settings)) {
+            val message = if (snapshot.authSession == null) R.string.game_shortcut_sign_in
+                else R.string.game_shortcut_finish_setup
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+            return
+        }
+
+        val catalog = sequenceOf(snapshot.libraryGames, snapshot.games, snapshot.catalogResult.games)
+            .flatMap { it.asSequence() }
+        val game = shortcut.launchGame(catalog)
+        clearSelectedGame()
+        if (game.requiresMembershipUpgrade()) {
+            Toast.makeText(context, R.string.catalog_membership_upgrade_required, Toast.LENGTH_LONG).show()
+            return
+        }
+        play(game, skipStoreChoice = true)
+    }
+
+    private val _controllerLink = MutableStateFlow<ControllerLink?>(null)
+    internal val controllerLink = _controllerLink.asStateFlow()
+
+    internal fun closeControllerLink() {
+        _controllerLink.value = null
+    }
+
     fun handleExternalLaunchIntent(intent: Intent?) {
         if (intent == null) return
         val uri = intent.data
+        if (uri?.scheme == "opennow" && uri.host == "controller") {
+            // This namespace never falls through to game launching, even for a malformed id.
+            if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) {
+                _controllerLink.value = controllerLinkFrom(uri)
+            }
+            return
+        }
         if (localTvConnector.isPairUri(uri)) {
             if (state.value.androidTvProfile) {
                 _state.update { it.copy(error = "Pairing links must be opened on the Android phone") }
@@ -4611,8 +4852,12 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         return if (selectedIndex >= 0) copy(selectedVariantIndex = selectedIndex) else this
     }
 
-    private fun currentDebugLogText(readableOnly: Boolean = false): String {
-        val snapshot = state.value
+    private fun currentDebugLogText(readableOnly: Boolean = false, forHistory: Boolean = false): String {
+        val snapshot = screenState.value
+        val account = snapshot.activeCloudAccount
+        val provider = snapshot.authSession?.provider?.code ?: account?.providerCode
+        val tier = snapshot.subscriptionInfo?.membershipTier ?: account?.membershipTier
+        val partnerFailure = latestPartnerFailure.value ?: retainedPartnerFailure
         val session = snapshot.streamSession
         val codecReport = snapshot.codecReport
         val now = System.currentTimeMillis()
@@ -4623,7 +4868,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         val apiSnapshot = OpenNowHttpDiagnostics.snapshot()
         val api = apiSnapshot.entries
         val streamHistory = diagnosticStreamHistory.capture()
-        val lastStream = (lastCompletedStreamDiagnostics ?: diagnosticHistoryStore.lastStreamSnapshot())
+        val lastStream = (lastCompletedStreamDiagnostics?.value ?: diagnosticHistoryStore.lastStreamSnapshot())
             ?.takeUnless { retained ->
                 streamHistory.samples.lastOrNull()?.capturedAtEpochMs?.let { currentLastSample ->
                     retained["lastSampleCapturedAtEpochMs"]?.jsonPrimitive?.contentOrNull == currentLastSample.toString()
@@ -4657,8 +4902,15 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             ))
             put("failureAssessment", assessment)
             put("streamConnections", streamConnections)
+            put("adDelivery", AdDeliveryDiagnostics.snapshot())
             put("processExitHistory", OpenNowJson.encodeToJsonElement(exitHistory))
             previousJavaCrash?.let { put("previousJavaCrash", it) }
+            partnerFailure?.let { failure ->
+                put("lastPartnerFailure", buildJsonObject {
+                    put("timestamp", diagnosticTimestamp(failure.capturedAtEpochMs))
+                    put("summary", failure.text)
+                })
+            }
             put("capturedAt", diagnosticTimestamp(now))
             put("capturedAtEpochMs", now)
             put("uptimeMs", anchor.elapsedMs)
@@ -4668,8 +4920,8 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 put("build", snapshot.androidUpdate.currentVersionCode)
                 put("debug", BuildConfig.DEBUG)
                 put("distribution", snapshot.androidUpdate.installSource.distributionKind)
-                put("provider", snapshot.authSession?.provider?.code)
-                put("membershipTier", snapshot.subscriptionInfo?.membershipTier ?: snapshot.authSession?.user?.membershipTier)
+                put("provider", provider)
+                put("membershipTier", tier)
             })
             put("device", OpenNowJson.encodeToJsonElement(device))
             put("deviceRuntime", OpenNowJson.encodeToJsonElement(runtime))
@@ -4684,6 +4936,9 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 put("providerDefaultUrl", snapshot.authSession?.provider?.streamingServiceUrl)
                 put("sessionBaseUrl", session?.streamingBaseUrl)
                 put("settings", OpenNowJson.encodeToJsonElement(snapshot.settings.stream))
+                if (snapshot.settings.dlssOverrides != DlssOverrides()) {
+                    put("dlssOverrides", OpenNowJson.encodeToJsonElement(snapshot.settings.dlssOverrides))
+                }
                 snapshot.activeStreamSettings?.let { put("activeSettings", OpenNowJson.encodeToJsonElement(it)) }
                 storage?.let { put("storage", OpenNowJson.encodeToJsonElement(it)) }
                 latest?.let {
@@ -4694,7 +4949,11 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             lastStream?.let { put("lastCompletedStream", it) }
             put("inputSettings", buildJsonObject {
                 put("mouseLock", snapshot.settings.externalMousePointerLock)
-                put("touch", OpenNowJson.encodeToJsonElement(touch))
+                put("touch", OpenNowJson.encodeToJsonElement(touch.copy(
+                    buttonAppearances = touch.buttonAppearances.mapValues { (_, appearance) ->
+                        appearance.copy(customIcon = null)
+                    },
+                )))
             })
             codecReport?.let { put("codecs", OpenNowJson.encodeToJsonElement(it)) }
             put("cpuBuckets", OpenNowJson.encodeToJsonElement(cpuDiagnosticBuckets(cpu)))
@@ -4714,7 +4973,10 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             appendLine("[Overview]")
             appendLine(snapshot.androidUpdate.debugHeaderLine())
             appendLine("Game: ${snapshot.streamGame?.title ?: "none"} | state=${snapshot.streamStatus} | page=${snapshot.page}")
-            appendLine("Provider: ${snapshot.authSession?.provider?.code.orEmpty()} | tier=${snapshot.subscriptionInfo?.membershipTier ?: snapshot.authSession?.user?.membershipTier.orEmpty()}")
+            appendLine("Provider: ${provider.orEmpty()} | tier=${tier.orEmpty()}")
+            partnerFailure?.let {
+                appendLine("Last partner failure (historical): ${diagnosticTimestamp(it.capturedAtEpochMs)} ${it.text}")
+            }
             snapshot.error?.let { appendLine("ERROR: $it") }
             if (snapshot.launchPhase.isNotBlank()) appendLine("Launch: ${snapshot.launchPhase} | queue=${snapshot.queuePosition ?: "none"}")
             exitHistory.records.firstOrNull()?.let {
@@ -4785,28 +5047,28 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             appendLine("[Timeline — ${events.size} events]")
             events.forEach { appendLine("${diagnosticTimestamp(it.timestampMs)} [${it.category}] ${it.message}") }
             appendLine()
-            appendLine("[API — ${api.size} records; full payloads in parser block]")
+            val apiDetail = if (forHistory) "periodic request summaries" else "full payloads in parser block"
+            appendLine("[API — ${api.size} records; $apiDetail]")
             appendLine("Retention: evicted=${apiSnapshot.evictedRecords} oversizedBodies=${api.sumOf { it.truncatedBodies }} streamSamples=${streamHistory.samples.size} streamEvicted=${streamHistory.evictedSamples}")
             api.forEachIndexed { index, entry -> appendLine("api.${index + 1} ${entry.summary()}") }
             appendLine()
             appendLine("[Machine-readable JSON — schema 2]")
         }
-        if (readableOnly) return diagnosticReadableReport(human)
-        return renderDiagnosticReport(human, parserData(), api)
+        if (readableOnly) return boundDiagnosticPlainText(diagnosticReadableReport(human), DIAGNOSTIC_CURRENT_EXPORT_BYTES)
+        return renderDiagnosticReport(human, parserData(), api, forHistory = forHistory)
     }
 
-    private fun debugLogText(readableOnly: Boolean = false): String {
+    private suspend fun debugLogText(readableOnly: Boolean = false): String {
+        openNowApplication.awaitDiagnosticsReady()
         val current = currentDebugLogText(readableOnly)
         val checkpoint = runCatching { streamDiagnosticCheckpointStore.previousCheckpoint() }
             .getOrNull()
         val previous = diagnosticHistoryStore.previousSnapshot()?.let {
             val text = if (readableOnly) diagnosticReadableReport(it.text)
                 else sanitizeDiagnosticExport(it.text)
-            it.copy(text = text)
+            it.copy(text = boundDiagnosticSnapshot(text, DIAGNOSTIC_HISTORY_TEXT_BYTES))
         }
-        val withCheckpoint = if (checkpoint == null) current else
-            "$current\n\n[Last retained stream checkpoint from an earlier app run]\n$checkpoint"
-        return appendPreviousDiagnosticSnapshot(withCheckpoint, previous)
+        return assembleDiagnosticExport(current, checkpoint, previous)
     }
 
     suspend fun sanitizedDebugLogText(): String = withContext(Dispatchers.IO) { debugLogText() }
@@ -4950,10 +5212,9 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             }
             persistSubscriptionTier(session, sub)
             _state.update { current ->
+                if (!current.authSession.isSameAuthAccount(session)) return@update current
                 current.copy(
-                    authSession = current.authSession?.let { active ->
-                        if (active.isSameAuthAccount(session)) active.withSubscriptionTier(sub) else active
-                    },
+                    authSession = current.authSession?.withSubscriptionTier(sub),
                     savedAccounts = savedAccountsSnapshot(),
                     subscriptionInfo = sub ?: SubscriptionInfo(membershipTier = ""),
                 )
@@ -5185,8 +5446,13 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                     )
                 }
                 recordDebugEvent("catalog", "Catalog load failed error=${error.debugMessage()}")
-                // Keep cached games visible, but still recover the failed network refresh.
-                scheduleCatalogRetry()
+                if (shouldScheduleCatalogRetry(error, catalogRetryAttempt)) {
+                    scheduleCatalogRetry()
+                } else {
+                    catalogRetryJob?.cancel()
+                    // CloudMatch can still return a queue or running game when the catalog is blocked.
+                    if (libraryScopeIsCurrent()) refreshActiveSession()
+                }
             }
         }
         subscriptionJob.join()
@@ -5391,10 +5657,10 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun catalogLoadErrorMessage(error: Throwable, fallback: String): String =
-        if (error is GfnGraphQlUnauthorizedException) {
-            getApplication<Application>().getString(R.string.catalog_sign_in_rejected)
-        } else {
-            error.message ?: fallback
+        when (error) {
+            is GfnGraphQlUnauthorizedException -> getApplication<Application>().getString(R.string.catalog_sign_in_rejected)
+            is GfnGraphQlBlockedException -> getApplication<Application>().getString(R.string.catalog_request_blocked)
+            else -> error.message ?: fallback
         }
 
     private fun showPrintedWasteSelector(game: GameInfo) {
@@ -5479,14 +5745,24 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         val auth = state.value.authSession ?: return
         val settings = effectiveStreamSettings()
         val token = auth.tokens.idToken ?: auth.tokens.accessToken
-        val active = runCatching { sessionRepository.getActiveSessions(token, effectiveStreamingBaseUrl(auth), settings) }
-            .getOrDefault(emptyList())
-            .firstOrNull { it.status in setOf(1, 2, 3) && it.matchesStreamSettings(settings) }
-        _state.update { it.copy(activeSession = active) }
+        if (state.value.streamStatus != "idle") return
+        val baseUrl = effectiveStreamingBaseUrl(auth)
+        val lookup = runCatching {
+            val sessions = sessionRepository.getActiveSessions(token, baseUrl, settings)
+            activeSessionLaunchConflict(sessions, launchAppId = null, settings = settings)
+        }.onFailure { error ->
+            if (error is CancellationException) throw error
+            recordDebugEvent("queue", "Active session refresh failed error=${error.debugMessage()}")
+        }
+        _state.update { current ->
+            if (current.authSession.isSameAuthAccount(auth) && effectiveStreamingBaseUrl(auth) == baseUrl) {
+                current.withActiveSessionLookup(lookup)
+            } else current
+        }
     }
 
     private suspend fun resumeKnownActiveSession(
-        token: String,
+        auth: AuthSession,
         active: ActiveSessionInfo,
         settings: StreamSettings,
         baseUrl: String,
@@ -5500,14 +5776,14 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         if (active.isReadyForClaim()) {
             recordDebugEvent("queue", "Active session already ready for claim ${active.debugSummary()}")
             _state.update { it.copy(launchPhase = "Resuming session") }
-            return claimActiveSessionOrContinuePolling(token, active, settings)
+            return claimActiveSessionOrContinuePolling(auth, active, settings)
         }
 
         val pending = active.toPendingSession(zone = "prod")
         recordDebugEvent("queue", "Hydrating active session before resume ${pending.debugSummary()}")
         val hydrated = runCatching {
             sessionRepository.pollSession(
-                token = token,
+                token = auth.gfnRequestToken(),
                 streamingBaseUrl = active.streamingBaseUrl ?: baseUrl,
                 serverIp = active.serverIp,
                 zone = "prod",
@@ -5541,9 +5817,9 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             )
             recordDebugEvent("queue", "Resume session became ready ${latest.debugSummary()}")
             _state.update { it.copy(launchPhase = "Resuming session") }
-            return claimActiveSessionOrContinuePolling(token, hydratedActive, settings)
+            return claimActiveSessionOrContinuePolling(auth, hydratedActive, settings)
         }
-        return pollUntilReady(token, latest, settings)
+        return pollUntilReady(auth, latest, settings)
     }
 
     /**
@@ -5553,9 +5829,11 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
      * well-formed touch packets.
      */
     private suspend fun appLaunchModeFor(game: GameInfo?, settings: StreamSettings): Int {
-        val nativeTouch = resolveStreamInputModeAtLaunch(game, settings) == StreamInputMode.NativeTouch
-        return if (nativeTouch) GfnAppLaunchMode.TOUCH_FRIENDLY else GfnAppLaunchMode.GAMEPAD_FRIENDLY
+        return resolveStreamInputModeAtLaunch(game, settings).appLaunchMode()
     }
+
+    private fun StreamInputMode.appLaunchMode(): Int =
+        if (this == StreamInputMode.NativeTouch) GfnAppLaunchMode.TOUCH_FRIENDLY else GfnAppLaunchMode.GAMEPAD_FRIENDLY
 
     fun chooseLaunchInputMode(mode: StreamInputMode, rememberForGame: Boolean = false) {
         launchInputModeChoice?.complete(LaunchInputModeChoice(mode, rememberForGame))
@@ -5638,7 +5916,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private suspend fun claimActiveSessionOrContinuePolling(
-        token: String,
+        auth: AuthSession,
         active: ActiveSessionInfo,
         settings: StreamSettings,
         recoveryMode: Boolean = false,
@@ -5646,11 +5924,12 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         return try {
             // Claiming re-sends the session request body, so repeating the mode the session was
             // created with keeps it from being downgraded mid-flight.
+            val mode = resolveStreamInputModeAtLaunch(_state.value.streamGame, settings)
             sessionRepository.claimSession(
-                token = token,
+                token = auth.gfnRequestToken(),
                 active = active,
-                settings = settings,
-                appLaunchMode = appLaunchModeFor(_state.value.streamGame, settings),
+                settings = settings.forStreamInputMode(mode),
+                appLaunchMode = mode.appLaunchMode(),
                 recoveryMode = recoveryMode,
             )
         } catch (error: SessionClaimNotReadyException) {
@@ -5669,13 +5948,27 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                     queueAdActiveId = chooseQueueAdActiveId(it.queueAdActiveId, latest),
                 )
             }
-            pollUntilReady(token, latest, settings)
+            pollUntilReady(auth, latest, settings)
         }
     }
 
-    private suspend fun pollUntilReady(token: String, created: SessionInfo, settings: StreamSettings): SessionInfo {
+    private suspend fun pollUntilReady(auth: AuthSession, created: SessionInfo, settings: StreamSettings): SessionInfo {
+        val pollAuth = GfnQueuePollAuth(
+            account = auth,
+            active = authStore::activeSession,
+            elapsedMs = SystemClock::elapsedRealtime,
+            refresh = { rejected ->
+                authRepository.restore(removeExpiredSessionOnFailure = false, rejectedSession = rejected)
+            },
+        )
         var latest = created
         var pollCount = 0
+        val queueTrend = QueueTrendEstimator(created.sessionId)
+        fun updateWaitEstimate(session: SessionInfo) {
+            val position = queueDisplayPosition(session)
+                .takeUnless { session.isReadyForStream() || session.adState?.isQueuePaused == true }
+            _queueWait.value = queueTrend.observe(position, SystemClock.elapsedRealtime())
+        }
         val launchBase = created.streamingBaseUrl ?: effectiveStreamingBaseUrl()
         var assignedPollBase = created.sessionControlPollBaseUrl()
         if (isTerminalSessionStatus(latest.status)) {
@@ -5683,6 +5976,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         }
         recordDebugEvent("queue", "Begin polling ${latest.debugSummary()}")
         recordDebugEvent("queue", "Queue poll target=${hostForDebug(assignedPollBase ?: launchBase)}")
+        updateWaitEstimate(latest)
         _state.update {
             it.copy(
                 streamSession = latest,
@@ -5720,16 +6014,18 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             pollCount += 1
             val pollTarget = assignedPollBase ?: launchBase
             val polled = try {
-                sessionRepository.pollSession(
-                    token = token,
-                    streamingBaseUrl = pollTarget,
-                    serverIp = null,
-                    zone = latest.zone,
-                    sessionId = latest.sessionId,
-                    clientId = latest.clientId,
-                    deviceId = latest.deviceId,
-                    settings = settings,
-                )
+                pollAuth.poll { token ->
+                    sessionRepository.pollSession(
+                        token = token,
+                        streamingBaseUrl = pollTarget,
+                        serverIp = null,
+                        zone = latest.zone,
+                        sessionId = latest.sessionId,
+                        clientId = latest.clientId,
+                        deviceId = latest.deviceId,
+                        settings = settings,
+                    )
+                }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 if (shouldStopGfnQueuePolling(e)) {
@@ -5750,10 +6046,16 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             recordDebugEvent("queue", "Poll #$pollCount target=${hostForDebug(pollTarget)} result ${latest.debugSummary()}")
             if (isTerminalSessionStatus(latest.status)) {
                 recordDebugEvent("queue", "Polling stopped at terminal session status=${latest.status} ${latest.shortDebugId()}")
+                _queueWait.value = null
                 throw TerminalSessionStatusException(latest.status, latest)
             }
+            updateWaitEstimate(latest)
+            val activeAuth = authStore.activeSession()?.takeIf { it.isSameAuthAccount(auth) }
+                ?: throw CancellationException("The signed-in account changed")
             _state.update {
+                if (!it.authSession.isSameAuthAccount(auth)) return@update it
                 it.copy(
+                    authSession = it.authSession?.copy(tokens = activeAuth.tokens),
                     streamSession = latest,
                     launchPhase = loadingPhaseFor(latest),
                     queuePosition = stableQueueDisplayPosition(it, latest),
@@ -5761,19 +6063,15 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
         }
+        _queueWait.value = null
         recordDebugEvent("queue", "Polling complete after $pollCount polls ${latest.debugSummary()}")
         return latest
     }
 
     private fun effectiveStreamingBaseUrl(sessionOverride: AuthSession? = null): String {
-        val settings = state.value.settings
-        val auth = sessionOverride ?: state.value.authSession
-        val isNvidia = auth?.provider?.code?.equals("NVIDIA", ignoreCase = true) == true
-        if (isNvidia) {
-            val region = settings.stream.region.trim()
-            if (region.isNotBlank()) return region
-        }
-        return auth?.provider?.streamingServiceUrl ?: state.value.selectedProvider.streamingServiceUrl
+        val snapshot = state.value
+        val provider = sessionOverride?.provider ?: snapshot.authSession?.provider ?: snapshot.selectedProvider
+        return provider.streamingBaseForLaunch(snapshot.settings.stream.region)
     }
 
     private fun shouldUsePrintedWasteQueue(auth: AuthSession): Boolean {

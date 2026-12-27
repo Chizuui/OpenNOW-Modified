@@ -301,7 +301,9 @@ private fun Float.finiteIn(minimum: Float, maximum: Float, fallback: Float): Flo
 
 internal fun AppSettings.normalizedForAndroid(): AppSettings {
     val streamDefaults = StreamSettings()
-    val compatibleStream = stream.withAndroidSettingsAvailability()
+    val confirmedHdr = nerdMode && hdrWarningConfirmed && stream.hdrEnabled
+    val compatibleStream = (if (stream.hdrEnabled && !confirmedHdr) stream.selectingHdr(false) else stream)
+        .withAndroidSettingsAvailability()
     val lowPowerSafe = compatibleStream.copy(
         codec = compatibleStream.codec,
         sessionProxyUrl = stream.sessionProxyUrl.trim(),
@@ -343,6 +345,8 @@ internal fun AppSettings.normalizedForAndroid(): AppSettings {
         uiAccent = if (uiAccent == UiAccent.LegacyOrange) UiAccent.Violet else uiAccent,
         selectionEffectColors = selectionEffectColors?.normalized(),
         stream = lowPowerSafe,
+        hdrWarningConfirmed = lowPowerSafe.hdrEnabled,
+        dlssOverrides = dlssOverrides.normalized(),
         posterSizeScale = posterSizeScale.finiteIn(MIN_GAME_CARD_SCALE, MAX_GAME_CARD_SCALE, 1f),
         navigationRailBackgroundOpacity = navigationRailBackgroundOpacity?.finiteIn(0f, 1f, 0.75f),
         uselessMascotDelaySeconds = normalizeMascotDelaySeconds(uselessMascotDelaySeconds),
@@ -352,6 +356,7 @@ internal fun AppSettings.normalizedForAndroid(): AppSettings {
         gameBordersDefaultVersion = GAME_BORDERS_DEFAULT_VERSION,
         streamMenuShortcut = androidKeyboardShortcutDisplay(streamMenuShortcut),
         streamKeyboardButtonPosition = streamKeyboardButtonPosition.normalized(),
+        overlay = overlay.normalized(),
         streamStatsBackgroundOpacity = streamStatsBackgroundOpacity.finiteIn(
             0f, 1f, DEFAULT_STREAM_STATS_BACKGROUND_OPACITY,
         ),
@@ -610,9 +615,10 @@ class AuthStore(context: Context) {
         save(PersistedAuthState())
     }
 
+    internal fun existingDeviceId(): String? = sharedPrefs.getString(KEY_DEVICE_ID, null)?.takeIf(String::isNotBlank)
+
     fun stableDeviceId(): String {
-        val existing = sharedPrefs.getString(KEY_DEVICE_ID, null)
-        if (!existing.isNullOrBlank()) return existing
+        existingDeviceId()?.let { return it }
         val next = UUID.randomUUID().toString()
         sharedPrefs.edit().putString(KEY_DEVICE_ID, next).commit()
         return next
@@ -994,7 +1000,7 @@ internal fun AndroidTouchSettings.normalizedTouchControls(): AndroidTouchSetting
         keyboardButtons = normalizedKeyboardButtons,
         buttonAppearances = buttonAppearances
             .filterKeys { it in fixedAppearanceKeys || it in keyboardAppearanceKeys }
-            .mapValues { (_, appearance) -> appearance.normalized() }
+            .mapValues { (key, appearance) -> appearance.normalized(normalizedKeyboardButtons.isWheelKey(key)) }
             .filterValues { it != TouchButtonAppearance() },
         opacity = opacity.finiteIn(0f, 1f, touchDefaults.opacity),
         buttonBackgroundOpacity = buttonBackgroundOpacity.finiteIn(0f, 1f, touchDefaults.buttonBackgroundOpacity),
@@ -1021,6 +1027,9 @@ internal fun AndroidTouchSettings.normalizedTouchControls(): AndroidTouchSetting
             3f,
             touchDefaults.aimZoneSensitivity,
         ),
+        cameraSensitivityX = cameraSensitivityX.finiteIn(0.25f, 3f, 1f),
+        cameraSensitivityY = cameraSensitivityY.finiteIn(0.25f, 3f, 1f),
+        hiddenButtons = hiddenButtons.intersect(individualGamepadButtons.toSet()),
         joystickDeadZone = joystickDeadZone.finiteIn(0f, 0.3f, touchDefaults.joystickDeadZone),
         gyroscopeSensitivity = gyroscopeSensitivity.finiteIn(0.25f, 3f, touchDefaults.gyroscopeSensitivity),
         gyroscopeDeadZone = gyroscopeDeadZone.finiteIn(0f, 0.2f, touchDefaults.gyroscopeDeadZone),
@@ -1037,6 +1046,7 @@ internal fun AndroidTouchSettings.normalizedTouchControls(): AndroidTouchSetting
             TouchOffset(
                 x = offset.x.takeIf { it.isFinite() } ?: 0f,
                 y = offset.y.takeIf { it.isFinite() } ?: 0f,
+                viewport = offset.viewport?.takeIf { it.width in 1f..10000f && it.height in 1f..10000f },
             )
         },
     )

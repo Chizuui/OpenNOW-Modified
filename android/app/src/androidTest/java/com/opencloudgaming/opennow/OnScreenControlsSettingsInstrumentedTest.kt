@@ -120,12 +120,51 @@ class OnScreenControlsSettingsInstrumentedTest {
         compose.onNodeWithText("Touch layouts").performClick()
         compose.onNodeWithText("Import layout").performClick()
         compose.onNode(hasSetTextAction() and hasAnyAncestor(isDialog())).performTextInput(code)
-        compose.onNode(hasText("Import layout") and hasClickAction()).performClick()
+        compose.onNode(hasText("Preview") and hasClickAction()).performClick()
+        compose.waitUntil(5000) { compose.onAllNodesWithTag("preset-preview").fetchSemanticsNodes().isNotEmpty() }
+        compose.runOnIdle { assertTrue(settings.gameTouchLayouts.isEmpty()) }
+        compose.onNode(hasText("Import") and hasClickAction()).performClick()
+        compose.onNodeWithText("Import anyway").performClick()
         compose.runOnIdle {
             val selected = settings.gameTouchLayouts.getValue(gameKey).selected!!
             assertEquals("Shared HUD", selected.name)
             assertEquals(0.5f, selected.controls.opacity)
         }
+    }
+
+    @Test fun gameLayoutPickerOnlyOffersHudGenerationWhenSupported() {
+        var supported = false
+        var checks = 0
+        compose.setContent {
+            OpenNowTheme(AppSettings(), physicalControllerConnected = false) {
+                GameTouchLayoutPicker(
+                    gameTitle = "Test game",
+                    layouts = GameTouchLayouts(),
+                    onSelect = {},
+                    onCreate = {},
+                    onDelete = {},
+                    onAdd = { _, _ -> },
+                    hudBase = AndroidTouchSettings(),
+                    checkHudSupport = {
+                        checks += 1
+                        supported
+                    },
+                )
+            }
+        }
+
+        val generate = compose.onNodeWithText("Generate HUD with AI")
+        compose.onNodeWithText("Touch layouts").performClick()
+        compose.runOnIdle { assertEquals(1, checks) }
+        generate.assertDoesNotExist()
+        compose.onNodeWithText("Import layout").assertIsDisplayed()
+        compose.onNodeWithText("New layout").assertIsDisplayed()
+        compose.onNodeWithText("Close").performClick()
+
+        compose.runOnIdle { supported = true }
+        compose.onNodeWithText("Touch layouts").performClick()
+        generate.assertIsEnabled().performClick()
+        compose.onNodeWithText("Choose screenshot").assertIsDisplayed()
     }
 
     private fun show(
@@ -195,6 +234,88 @@ class OnScreenControlsSettingsInstrumentedTest {
         compose.onNodeWithText("WASD movement stick").assertIsDisplayed()
     }
 
+    @Test fun portraitEditorSeparatesSticksAndLetsYouResizeThemByTapping() {
+        compose.activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        compose.waitUntil(10_000) {
+            compose.activity.resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT
+        }
+        val saves = mutableListOf<AndroidTouchSettings>()
+        show(onChange = saves::add)
+        compose.onNodeWithText("Move buttons on screen").performClick()
+        fun group(label: String) = compose.onNode(SemanticsMatcher(label) {
+            it.config.getOrNull(androidx.compose.ui.semantics.SemanticsActions.OnClick)?.label == label
+        })
+        val left = group("Left stick size")
+        val right = group("Right stick size")
+        val dpad = group("D-pad size")
+        val initialBounds = left.fetchSemanticsNode().boundsInRoot
+        assertTrue(initialBounds.right < right.fetchSemanticsNode().boundsInRoot.left)
+        assertTrue(dpad.fetchSemanticsNode().boundsInRoot.bottom < initialBounds.top)
+        left.performClick()
+        compose.onNodeWithText("Left stick size").assertIsDisplayed()
+        compose.onNode(SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsActions.SetProgress))
+            .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.SetProgress) { it(0.8f) }
+        compose.onAllNodesWithText("Save").onLast().performClick()
+        assertTrue(left.fetchSemanticsNode().boundsInRoot.width < initialBounds.width)
+        compose.runOnIdle { assertTrue(saves.isEmpty()) }
+        compose.onNodeWithText("Save").performClick()
+        compose.runOnIdle { assertEquals(0.8f, saves.single().leftStickScale, 0.01f) }
+    }
+
+    @Test fun inactiveModePreviewsTheRightLayoutAndScaleCanBeUndone() {
+        val saved = mutableListOf<AndroidTouchSettings>()
+        var openedLive = false
+        show(initial = AndroidTouchSettings(keyboardModeEnabled = true),
+            onChange = saved::add, onEdit = { openedLive = true })
+        compose.onNodeWithText("Gamepad buttons").performClick()
+        compose.onNodeWithText("Move buttons on screen").performScrollTo().performClick()
+        compose.onNodeWithText("A", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithContentDescription("Size & position").performClick()
+        val slider = compose.onNode(SemanticsMatcher("Layout scale") {
+            it.config.getOrNull(SemanticsProperties.ProgressBarRangeInfo)?.range == 0.6f..1.4f
+        })
+        slider.performTouchInput { swipe(center, Offset(width * 0.2f, center.y), 400) }
+        compose.onNodeWithText("100%").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Undo").performClick()
+        compose.onNodeWithText("100%").assertIsDisplayed()
+        compose.onNodeWithText("Save").performClick()
+        compose.runOnIdle {
+            assertFalse(openedLive)
+            assertTrue(saved.single().keyboardModeEnabled)
+            assertEquals(1f, saved.single().scale, 0f)
+        }
+    }
+
+    @Test fun visualEditorSupportsUndoCancelAndSavingWithoutActivatingThePreview() {
+        val initial = AndroidTouchSettings(enabled = false)
+        val saves = mutableListOf<AndroidTouchSettings>()
+        show(initial = initial, onChange = saves::add)
+        compose.onNodeWithText("Keyboard & mouse buttons").performClick()
+        val edit = compose.onNodeWithText("Move buttons on screen")
+        edit.performScrollTo().performClick()
+        val button = compose.onNode(hasText("LMB") and hasAnyAncestor(isDialog()), useUnmergedTree = true)
+        fun centerX() = button.fetchSemanticsNode().boundsInRoot.center.x
+        fun move() = button.performTouchInput { swipe(center, center - Offset(120f, 40f), 400) }
+        val x = centerX()
+        move()
+        assertTrue(centerX() < x - 40f)
+        compose.onNodeWithContentDescription("Undo").performClick()
+        assertEquals(x, centerX(), 1f)
+        move()
+        compose.onNodeWithContentDescription("Cancel").performClick()
+        compose.runOnIdle { assertTrue(saves.isEmpty()) }
+        edit.performClick()
+        assertEquals(x, centerX(), 1f)
+        move()
+        compose.onNodeWithText("Save").performClick()
+        compose.runOnIdle {
+            val saved = saves.single()
+            assertFalse(saved.enabled)
+            assertFalse(saved.keyboardModeEnabled)
+            assertNotEquals(initial.offsets, saved.offsets)
+        }
+    }
+
     @Test fun browsingAndCustomizingKeyboardControlsDoesNotSelectThem() {
         var saved = AndroidTouchSettings()
         val selections = mutableListOf<Boolean>()
@@ -211,6 +332,20 @@ class OnScreenControlsSettingsInstrumentedTest {
         compose.onNodeWithText("Gamepad buttons").performScrollTo().performClick()
         compose.onNodeWithText("Use this layout").performScrollTo().assertIsEnabled()
         compose.runOnIdle { assertTrue(selections.isEmpty()) }
+    }
+
+    @Test fun aimZoneBehaviourCanBeChangedWithoutSwitchingInputMode() {
+        var saved = AndroidTouchSettings(aimMode = TouchAimMode.LockZone)
+        show(initial = saved, onChange = { saved = it })
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Sticks & motion aiming"))
+        compose.onNodeWithText("Sticks & motion aiming").performClick()
+        compose.onNodeWithText("Aim Zone behaviour").performScrollTo().performClick()
+        compose.onNodeWithText("Swipe").performClick()
+        compose.runOnIdle {
+            assertEquals(AimZoneBehaviour.Swipe, saved.aimZoneBehaviour)
+            assertEquals(TouchAimMode.LockZone, saved.aimMode)
+            assertFalse(saved.keyboardModeEnabled)
+        }
     }
 
     @Test fun browsingGamepadControlsPreservesAnExplicitKeyboardChoice() {
@@ -339,7 +474,7 @@ class OnScreenControlsSettingsInstrumentedTest {
                         controllerMouseAssistEnabled = false,
                         controllerMouseEmulationEnabled = controllerMouseEmulation,
                         showSessionTimer = true,
-                        sessionTimerLimit = SmartSessionLimit("Free", 1, SessionTimerMode.Countdown),
+                        sessionTimerLimit = smartSessionLimitFor(null, "FREE", "NVIDIA"),
                         sessionStartedAtMs = 0L,
                         sessionNowMs = 0L,
                         audioMuted = false,

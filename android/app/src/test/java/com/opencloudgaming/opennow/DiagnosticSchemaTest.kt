@@ -105,6 +105,7 @@ class DiagnosticSchemaTest {
                 "queuePosition" to nullable(int), "error" to nullable(str), "providerDefaultUrl" to nullable(str),
                 "sessionBaseUrl" to nullable(str), "settings" to descriptor(StreamSettings.serializer().descriptor),
                 "activeSettings" to descriptor(StreamSettings.serializer().descriptor),
+                "dlssOverrides" to descriptor(DlssOverrides.serializer().descriptor),
                 "storage" to descriptor(StorageAddon.serializer().descriptor),
                 "latestStatsCapturedAt" to str, "latestStats" to descriptor(StreamRuntimeStats.serializer().descriptor),
                 "session" to descriptor(SessionInfo.serializer().descriptor),
@@ -134,6 +135,7 @@ class DiagnosticSchemaTest {
             "events" to array(obj(mapOf("timestamp" to str, "category" to str, "message" to str))),
             "api" to array(api), "sessionScore" to score,
             "processExitHistory" to descriptor(DiagnosticProcessExitHistory.serializer().descriptor),
+            "lastPartnerFailure" to obj(mapOf("timestamp" to str, "summary" to str)),
             "previousJavaCrash" to obj(mapOf(
                 "scope" to constant("previous_process_uncaught_java_exception"),
                 "timestampEpochMs" to int, "timestamp" to str,
@@ -147,11 +149,16 @@ class DiagnosticSchemaTest {
             put("\$schema", "https://json-schema.org/draft/2020-12/schema")
             put("title", "OpenNOW Android diagnostic parser format 2")
             put("anyOf", JsonArray(listOf(
-                obj(properties, properties.keys.filter { it !in setOf("codecs", "lastCompletedStream", "streamConnections", "previousJavaCrash") }),
+                obj(properties, properties.keys.filter { it !in setOf("codecs", "lastCompletedStream", "streamConnections", "previousJavaCrash", "lastPartnerFailure") }),
                 obj(mapOf("schemaVersion" to buildJsonObject { put("const", 2) },
                     "incomplete" to buildJsonObject { put("const", true) },
-                    "persistence" to obj(mapOf("truncated" to buildJsonObject { put("const", true) },
-                        "originalCharacters" to int, "characterLimit" to int)))),
+                    "persistence" to JsonObject(obj(mapOf("truncated" to buildJsonObject { put("const", true) },
+                        "originalCharacters" to int, "characterLimit" to int, "byteLimit" to int),
+                        listOf("truncated", "originalCharacters")) + ("anyOf" to JsonArray(
+                            listOf("byteLimit", "characterLimit").map { limit ->
+                                buildJsonObject { put("required", JsonArray(listOf(JsonPrimitive(limit)))) }
+                            },
+                        ))))),
             )))
             put("\$defs", JsonObject(definitions))
         }

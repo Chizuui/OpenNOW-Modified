@@ -56,6 +56,7 @@ internal fun androidBugReportThreadClosed(status: String): Boolean =
 
 @Immutable
 data class AndroidBugReportThreadsState(
+    val requestedReportId: String? = null,
     val loading: Boolean = false,
     val reports: List<AndroidBugReportThread> = emptyList(),
     val postingReportId: String? = null,
@@ -65,6 +66,7 @@ data class AndroidBugReportThreadsState(
     val errorReportId: String? = null,
     val actionError: String? = null,
     val actionErrorReportId: String? = null,
+    val lastRefreshElapsedMs: Long? = null,
 )
 
 internal suspend fun closeAndroidBugReport(
@@ -265,8 +267,8 @@ private fun parseAndroidBugReportThread(json: JsonObject): AndroidBugReportThrea
             if (commentBody.isBlank() && commentFiles.isEmpty()) return@mapNotNull null
             AndroidBugReportComment(
                 id = commentId.take(160),
-                authorRole = comment.serverText("authorRole").orEmpty().ifBlank { "admin" }.take(20),
-                kind = comment.serverText("kind").orEmpty().ifBlank { "comment" }.take(20),
+                authorRole = comment.serverText("authorRole").orEmpty().take(20),
+                kind = comment.serverText("kind").orEmpty().take(20),
                 body = commentBody.take(3_000),
                 files = commentFiles,
                 createdAt = comment.serverLong("createdAt") ?: 0L,

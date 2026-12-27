@@ -78,7 +78,7 @@ class TouchEditorCompactScreenInstrumentedTest {
         compose.setContent {
             val density = LocalDensity.current
             CompositionLocalProvider(LocalDensity provides Density(density.density, 1.5f)) {
-                MaterialTheme { TouchStickSizeDialog(1f, {}, { removed = true }, {}) }
+                MaterialTheme { TouchStickSizeDialog(1f, { _, _ -> }, { removed = true }, {}) }
             }
         }
         assertFullyOnScreen(compose.onNodeWithText("Save"))
@@ -98,7 +98,13 @@ class TouchEditorCompactScreenInstrumentedTest {
             }
         }
         assertFullyOnScreen(compose.onNodeWithText("Close"))
-        compose.onNode(hasScrollToIndexAction()).assertHeightIsAtLeast(48.dp)
+        val results = compose.onNode(hasScrollToIndexAction()).assertHeightIsAtLeast(48.dp)
+        val bounds = results.getUnclippedBoundsInRoot()
+        if (bounds.bottom - bounds.top >= 144.dp) {
+            compose.onNodeWithText("Numpad").performScrollTo()
+            assertFullyOnScreen(compose.onNodeWithText("Numpad"))
+            assertFullyOnScreen(compose.onNode(hasSetTextAction()))
+        }
         compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("F12"))
         assertFullyOnScreen(compose.onNodeWithText("F12"))
         compose.onNodeWithText("F12").performClick()

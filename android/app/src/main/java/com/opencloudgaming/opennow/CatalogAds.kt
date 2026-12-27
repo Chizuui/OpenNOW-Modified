@@ -24,10 +24,10 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
@@ -75,25 +75,39 @@ private val CATALOG_AD_LIFETIME = 55.minutes
 private val CATALOG_AD_RETRY_DELAY = 30.seconds
 
 @Stable
-internal class CatalogAdAccess(val activity: ComponentActivity, val consent: AdConsent) {
+internal class CatalogAdAccess(
+    val activity: ComponentActivity,
+    val consent: AdConsent,
+    val policy: OpenNowAdPolicy,
+) {
     val storeTopAd = mutableStateOf<NativeAd?>(null)
     val libraryTopAd = mutableStateOf<NativeAd?>(null)
     val canShowAds: Boolean get() = consent.canRequestAds && !consent.showingForm
+    fun canShowTopAd(page: AppPage): Boolean = policy.topAdEnabled(page) && canShowAds
 }
 
 @Stable
-internal class CatalogAdSlots(gameCount: Int, val interval: Int) {
-    val stops = interval..gameCount step interval
-    private val ads = stops.associateWith { mutableStateOf<NativeAd?>(null) }
+internal class CatalogAdSlots(val interval: Int) {
+    // Keep only filled rows. A first-page preview expanding to the full list keeps its loads.
+    private val ads = mutableStateMapOf<Int, NativeAd>()
+    fun stops(gameCount: Int) = interval..gameCount step interval
 
-    operator fun get(stop: Int): NativeAd? = ads[stop]?.value
+    operator fun get(stop: Int): NativeAd? = ads[stop]
 
     fun set(stop: Int, ad: NativeAd?) {
-        ads.getValue(stop).value = ad
+        if (ad == null) ads.remove(stop) else ads[stop] = ad
     }
 }
 
+internal fun OpenNowAdPolicy.topAdEnabled(page: AppPage): Boolean = when (page) {
+    AppPage.Home -> store
+    AppPage.Library -> library
+    else -> false
+}
+
 internal fun canShowCatalogAds(state: OpenNowUiState): Boolean {
+    val policy = state.adPolicy ?: return false
+    if (!policy.catalog && !policy.topAdEnabled(state.page)) return false
     if ((state.page != AppPage.Home && state.page != AppPage.Library) || state.androidPictureInPictureActive) return false
     if (state.streamStatus == "idle") return true
     if (state.streamStatus != "queue" || !state.streamLaunchMinimized ||
@@ -106,16 +120,24 @@ internal fun canShowCatalogAds(state: OpenNowUiState): Boolean {
 }
 
 @Composable
-internal fun rememberCatalogAdAccess(enabled: Boolean, topPage: AppPage?): CatalogAdAccess? {
-    if (!enabled) return null
+internal fun rememberCatalogAdAccess(policy: OpenNowAdPolicy?, topPage: AppPage?): CatalogAdAccess? {
+    if (policy == null) return null
     val activity = LocalActivity.current as? ComponentActivity ?: return null
     val consent = rememberAdConsent(activity)
-    val access = remember(activity, consent) { CatalogAdAccess(activity, consent) }
+    val access = remember(activity, consent, policy) { CatalogAdAccess(activity, consent, policy) }
     val visibleTopPage by rememberUpdatedState(topPage)
     if (access.canShowAds) {
         LaunchedEffect(access) {
-            launch { keepTopCatalogAdLoaded(access, access.storeTopAd) { visibleTopPage == AppPage.Home } }
-            launch { keepTopCatalogAdLoaded(access, access.libraryTopAd) { visibleTopPage == AppPage.Library } }
+            if (policy.store) launch {
+                keepTopCatalogAdLoaded(access, access.storeTopAd, AdDeliveryDiagnostics.store) {
+                    visibleTopPage == AppPage.Home
+                }
+            }
+            if (policy.library) launch {
+                keepTopCatalogAdLoaded(access, access.libraryTopAd, AdDeliveryDiagnostics.library) {
+                    visibleTopPage == AppPage.Library
+                }
+            }
         }
     }
     return access
@@ -140,15 +162,13 @@ internal fun catalogGameGridIndex(gameIndex: Int, adInterval: Int?, headerCount:
 private suspend fun keepTopCatalogAdLoaded(
     access: CatalogAdAccess,
     slot: MutableState<NativeAd?>,
+    stats: AdDeliveryCounters,
     isVisiblePage: () -> Boolean,
 ) {
     while (true) {
-        snapshotFlow(isVisiblePage).first { it }
-        val ad = requestCatalogNativeAd(access, BuildConfig.CATALOG_TOP_NATIVE_AD_UNIT_ID, isVisiblePage)
-        if (ad == null) {
-            delay(CATALOG_AD_RETRY_DELAY)
-            continue
-        }
+        snapshotFlow { access.canShowAds && isVisiblePage() }.first { it }
+        val ad = requestCatalogNativeAd(access, BuildConfig.CATALOG_TOP_NATIVE_AD_UNIT_ID, stats, isVisiblePage)
+            ?: continue
         try {
             slot.value = ad
             delay(CATALOG_AD_LIFETIME)
@@ -165,15 +185,23 @@ internal fun rememberCatalogNativeAds(
     gameCount: Int,
     grid: LazyGridState,
 ): CatalogAdSlots? {
-    if (access?.canShowAds != true || gameCount < TARGET_GAMES_BETWEEN_ADS) return null
+    if (access?.canShowAds != true || !access.policy.catalog || gameCount < TARGET_GAMES_BETWEEN_ADS) return null
     val interval by remember(grid) {
         derivedStateOf { grid.layoutInfo.maxSpan.takeIf { it > 0 }?.let(::catalogAdInterval) }
     }
     val adInterval = interval?.takeIf { gameCount >= it } ?: return null
-    val slots = remember(access, grid, gameCount, adInterval) { CatalogAdSlots(gameCount, adInterval) }
+    val slots = remember(access, grid, adInterval) { CatalogAdSlots(adInterval) }
+    val currentGameCount by rememberUpdatedState(gameCount)
 
     LaunchedEffect(slots) {
-        var wanted by mutableStateOf(catalogAdPrefetchStops(gameCount, 1..1, adInterval))
+        val window by derivedStateOf {
+            if (grid.isScrollInProgress) return@derivedStateOf null
+            val count = currentGameCount
+            val visible = visibleCatalogGameCounts(grid.layoutInfo, count, adInterval) ?: (1..1)
+            catalogAdPrefetchStops(count, visible, adInterval)
+        }
+        fun nextStop() = window?.firstOrNull { slots[it] == null }
+
         val expirations = mutableMapOf<Int, Job>()
 
         fun evict(stop: Int) {
@@ -186,33 +214,21 @@ internal fun rememberCatalogNativeAds(
         try {
             coroutineScope {
                 launch {
-                    snapshotFlow {
-                        if (grid.isScrollInProgress) return@snapshotFlow null
-                        val visible = visibleCatalogGameCounts(grid.layoutInfo, gameCount, adInterval) ?: (1..1)
-                        catalogAdPrefetchStops(gameCount, visible, adInterval)
-                    }.filterNotNull().collect { window ->
-                        wanted = window
-                        val firstRetained = window.first - adInterval
-                        expirations.keys.filter { it !in firstRetained..window.last }.forEach(::evict)
+                    snapshotFlow { window }.filterNotNull().collect { wanted ->
+                        val firstRetained = wanted.first - adInterval
+                        expirations.keys.filter { it !in firstRetained..wanted.last }.forEach(::evict)
                     }
                 }
                 while (true) {
-                    snapshotFlow { !grid.isScrollInProgress && wanted.any { slots[it] == null } }.first { it }
-                    val ad = requestCatalogNativeAd(access, BuildConfig.CATALOG_INLINE_NATIVE_AD_UNIT_ID) {
-                        wanted.any { slots[it] == null }
-                    }
-                    if (ad == null) {
-                        delay(CATALOG_AD_RETRY_DELAY)
-                        continue
-                    }
+                    snapshotFlow { access.canShowAds && nextStop() != null }.first { it }
+                    val ad = requestCatalogNativeAd(
+                        access, BuildConfig.CATALOG_INLINE_NATIVE_AD_UNIT_ID, AdDeliveryDiagnostics.inlineCatalog,
+                    ) { nextStop() != null } ?: continue
                     var assigned = false
                     try {
+                        // Recheck the idle viewport after a load so a fling never inflates a native ad.
                         snapshotFlow { grid.isScrollInProgress }.first { !it }
-                        // The viewport can move during a load. Use the idle viewport, before
-                        // inserting the creative, so a fling never has to inflate a native ad.
-                        val visible = visibleCatalogGameCounts(grid.layoutInfo, gameCount, adInterval) ?: (1..1)
-                        val stop = catalogAdPrefetchStops(gameCount, visible, adInterval)
-                            .firstOrNull { slots[it] == null } ?: continue
+                        val stop = nextStop() ?: continue
                         slots.set(stop, ad)
                         assigned = true
                         expirations[stop] = launch {
@@ -250,7 +266,7 @@ internal fun visibleCatalogGameCounts(layout: LazyGridLayoutInfo, gameCount: Int
 }
 
 internal fun LazyGridScope.catalogTopAdItem(access: CatalogAdAccess?, page: AppPage) {
-    if (access?.canShowAds != true) return
+    if (access?.canShowTopAd(page) != true) return
     // The leading key stays in place so a filled ad can appear at the top without a scroll reset.
     item(key = CATALOG_TOP_AD_KEY, span = { GridItemSpan(maxLineSpan) }, contentType = CATALOG_AD_CONTENT_TYPE) {
         CatalogTopAdRow(access, page)
@@ -259,7 +275,7 @@ internal fun LazyGridScope.catalogTopAdItem(access: CatalogAdAccess?, page: AppP
 
 @Composable
 internal fun CatalogTopAdRow(access: CatalogAdAccess?, page: AppPage, modifier: Modifier = Modifier) {
-    if (access?.canShowAds != true) return
+    if (access?.canShowTopAd(page) != true) return
     val slot = if (page == AppPage.Library) access.libraryTopAd else access.storeTopAd
     CatalogAdRow(slot.value, compact = true, modifier = modifier)
 }
@@ -272,7 +288,7 @@ internal fun LazyGridScope.catalogGameItems(
     gameContent: @Composable LazyGridItemScope.(GameInfo) -> Unit,
 ) {
     var start = 0
-    if (ads != null) for (stop in ads.stops) {
+    if (ads != null) for (stop in ads.stops(games.size)) {
         items(games.subList(start, stop), key = { it.id }, contentType = { gameContentType }, itemContent = gameContent)
         item(
             key = "$CATALOG_AD_KEY_PREFIX$stop",
@@ -298,15 +314,23 @@ internal fun CatalogAdRow(ad: NativeAd?, compact: Boolean, modifier: Modifier = 
 private suspend fun requestCatalogNativeAd(
     access: CatalogAdAccess,
     adUnitId: String,
+    stats: AdDeliveryCounters,
     isWanted: () -> Boolean,
 ): NativeAd? {
     val activity = access.activity
     val lifecycle = activity.lifecycle
+    fun eligible() = lifecycle.currentState == Lifecycle.State.RESUMED && access.canShowAds && isWanted()
     lifecycle.withResumed {}
-    if (!access.canShowAds || !isWanted()) return null
+    if (!eligible()) return null
     val app = activity.applicationContext
-    if (!initializeGoogleAds(app)) return null
-    return catalogAdRequests.withPermit {
+    if (!initializeGoogleAds(app)) {
+        delay(CATALOG_AD_RETRY_DELAY)
+        return null
+    }
+    if (!eligible()) return null
+    var deferred = false
+    val ad = catalogAdRequests.withPermit {
+        if (!eligible()) return null
         val requestContext = currentCoroutineContext()
         var loaded: NativeAd? = null
         var delivered = false
@@ -316,14 +340,17 @@ private suspend fun requestCatalogNativeAd(
             // even if the placement disappears, so rapid navigation cannot pile up requests.
             val completed = withContext(NonCancellable) {
                 withTimeoutOrNull(GOOGLE_AD_LOAD_TIMEOUT) {
-                    loaded = loadCatalogNativeAd(app, adUnitId) {
-                        requestContext.isActive && lifecycle.currentState == Lifecycle.State.RESUMED &&
-                            access.canShowAds && isWanted()
+                    loaded = loadCatalogNativeAd(app, adUnitId, stats) {
+                        deferred = !requestContext.isActive || !eligible()
+                        !deferred
                     }
                     true
                 } == true
             }
-            if (!completed) Log.d(CATALOG_ADS_TAG, "Native ad request timed out")
+            if (!completed) {
+                stats.record(AdEvent.Timeout)
+                Log.d(CATALOG_ADS_TAG, "Native ad request timed out")
+            }
             requestContext.ensureActive()
             delivered = completed && access.canShowAds
             loaded.takeIf { delivered }
@@ -331,19 +358,26 @@ private suspend fun requestCatalogNativeAd(
             if (!delivered) loaded?.destroy()
         }
     }
+    // Only back off after failure. Leaving the tab or starting a scroll before dispatch
+    // should wait on the caller's visibility gate, without consuming a request permit.
+    if (ad == null && !deferred) delay(CATALOG_AD_RETRY_DELAY)
+    return ad
 }
 
 private suspend fun loadCatalogNativeAd(
     app: Context,
     adUnitId: String,
+    stats: AdDeliveryCounters,
     canRequest: () -> Boolean,
 ): NativeAd? = suspendCancellableCoroutine { result ->
     CoroutineScope(result.context).launch(Dispatchers.IO) {
         try {
             val loader = AdLoader.Builder(app, adUnitId)
                 .forNativeAd { ad ->
+                    stats.record(AdEvent.Loaded)
                     // Catalog placements use image-only units to avoid video work while browsing.
                     if (ad.mediaContent?.hasVideoContent() == true || ad.headline.isNullOrBlank()) {
+                        stats.record(AdEvent.RejectedCreative)
                         Log.d(CATALOG_ADS_TAG, "Native creative does not fit the image placement")
                         ad.destroy()
                         result.resume(null)
@@ -352,19 +386,28 @@ private suspend fun loadCatalogNativeAd(
                     }
                 }
                 .withAdListener(object : AdListener() {
+                    override fun onAdImpression() = stats.record(AdEvent.Impression)
+
                     override fun onAdFailedToLoad(error: LoadAdError) {
+                        stats.loadFailed(error)
                         Log.d(CATALOG_ADS_TAG, "Native ad unavailable (${error.domain}/${error.code})")
                         result.resume(null)
                     }
                 })
                 .build()
             withContext(Dispatchers.Main.immediate) {
-                if (canRequest()) loader.loadAd(googleAdRequest())
-                else result.resume(null)
+                if (canRequest()) {
+                    stats.record(AdEvent.Request)
+                    loader.loadAd(googleAdRequest())
+                } else {
+                    stats.record(AdEvent.Deferred)
+                    result.resume(null)
+                }
             }
         } catch (error: CancellationException) {
             throw error
         } catch (error: RuntimeException) {
+            stats.record(AdEvent.StartFailed)
             Log.w(CATALOG_ADS_TAG, "Native ad request failed", error)
             result.resume(null)
         }
