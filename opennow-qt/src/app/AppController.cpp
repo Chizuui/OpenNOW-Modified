@@ -36,24 +36,27 @@ AppController::AppController(QObject *parent)
 {
 }
 
-int AppController::screenDpi(QWindow *window) const
+int AppController::remoteDpi(qreal scale, qreal nativeHeight, int streamHeight)
 {
-    const QScreen *screen = window ? window->screen() : nullptr;
-    if (!screen) {
-        if (const QWindow *focus = QGuiApplication::focusWindow())
-            screen = focus->screen();
-    }
+    const qreal ratio = nativeHeight > 0.0 && streamHeight > 0 ? streamHeight / nativeHeight : 1.0;
+    // Windows has no scale below 100%.
+    return std::clamp(qRound(96.0 * scale * ratio), 96, 288);
+}
+
+int AppController::screenDpi(int streamHeight) const
+{
+    const QWindow *focus = QGuiApplication::focusWindow();
+    const QScreen *screen = focus ? focus->screen() : nullptr;
     if (!screen)
         screen = QGuiApplication::primaryScreen();
     if (!screen)
         return 96;
 
-    // Universal: native pixels / panel mm.
-    // size() is logical points; × devicePixelRatio → framebuffer pixels.
-    // Fixes Mac Retina where physicalDotsPerInch() alone under-reports (~128 vs ~255).
-    // Win/Linux: same formula when EDID physicalSize is present.
     const qreal dpr = std::max<qreal>(1.0, screen->devicePixelRatio());
     const QSizeF logical = screen->size();
+#ifdef Q_OS_MACOS
+    Q_UNUSED(streamHeight)
+    // Native pixels / panel mm: physicalDotsPerInch() alone under-reports Retina (~128 vs ~255).
     const QSizeF mm = screen->physicalSize();
     if (logical.width() > 0.0 && logical.height() > 0.0
             && mm.width() > 0.0 && mm.height() > 0.0) {
@@ -68,6 +71,11 @@ int AppController::screenDpi(QWindow *window) const
     if (qIsFinite(dpi) && dpi >= 72.0 && dpi <= 480.0)
         return qRound(dpi);
     return qRound(96.0 * dpr);
+#else
+    // The seat scales its desktop by this. A 14-inch 1080p panel is 157 physical DPI, which
+    // enlarges a desktop that the user runs at 100%, so follow the user's own scale.
+    return remoteDpi(dpr, logical.height() * dpr, streamHeight);
+#endif
 }
 
 void AppController::setConsoleLaunchInputBlocked(bool blocked)

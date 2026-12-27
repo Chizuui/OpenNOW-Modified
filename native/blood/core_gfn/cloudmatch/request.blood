@@ -62,8 +62,8 @@ priv fn monitor_display_data(hdr: bool, settings: core_app.json.Value) -> core_a
 
 priv fn copy_of(value: core_app.json.Value, key: str) -> core_app.json.Value { value.index(key).to_value() }
 
-/// DPI for `clientRequestMonitorSettings` (remote Windows UI scale): the reported physical screen
-/// DPI, or else 96 times the device pixel ratio.
+/// DPI for `clientRequestMonitorSettings` (remote Windows UI scale): the reported
+/// screen DPI, or else 96 times the device pixel ratio.
 priv fn monitor_request_dpi(params: core_app.json.Value, settings: core_app.json.Value) -> i64 {
     for key in ["screenDpi", "displayDpi"] {
         if usable_dpi(params.index(key)) is .Some(dpi) { return dpi }

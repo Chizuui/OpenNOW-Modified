@@ -15,6 +15,19 @@ class AppControllerTest final : public QObject
     Q_OBJECT
 
 private slots:
+    void remoteDpiKeepsTheDesktopTheSizeItHasLocally()
+    {
+        // A 14-inch 1080p laptop at 100%: its 157 physical DPI must not enlarge the seat.
+        QCOMPARE(AppController::remoteDpi(1.0, 1080, 1080), 96);
+        QCOMPARE(AppController::remoteDpi(1.5, 1080, 1080), 144);
+        QCOMPARE(AppController::remoteDpi(1.5, 2160, 2160), 144);
+        // A 4K TV at 300% stretches a 1080p stream to twice its size already.
+        QCOMPARE(AppController::remoteDpi(3.0, 2160, 1080), 144);
+        QCOMPARE(AppController::remoteDpi(1.0, 1080, 720), 96);
+        QCOMPARE(AppController::remoteDpi(1.25, 0, 0), 120);
+        QCOMPARE(AppController::remoteDpi(4.0, 2160, 2160), 288);
+    }
+
     void streamScreenshotSavesOnlyTheProvidedFrame()
     {
         QTemporaryDir pictures;

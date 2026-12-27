@@ -2079,8 +2079,7 @@ QtObject {
             Object.assign({}, pendingLaunchParams, {
                 runtimeCapabilities: nativeRuntimeCapabilities,
                 maxEntitledFps: settingsOwner.maxEntitledFps(String(settings.resolution || "")),
-                // Active display physical DPI (auto per screen / OS).
-                screenDpi: AppController.screenDpi(),
+                screenDpi: AppController.screenDpi(parseInt(String(settings.resolution || "").split("x")[1]) || 0),
                 devicePixelRatio: Screen.devicePixelRatio
             }), 60000)
         if (streamCreateRequestId === "") {

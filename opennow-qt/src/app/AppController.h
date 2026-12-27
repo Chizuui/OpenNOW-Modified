@@ -75,8 +75,10 @@ public:
 
     void setOverlayTransitionGuard(std::function<bool(bool)> guard);
 
-    // Physical DPI of the window's screen (or primary). Used for remote UI scale.
-    Q_INVOKABLE int screenDpi(QWindow *window = nullptr) const;
+    // DPI that sets the seat's desktop scale for a stream of this height: the scale of the focused
+    // window's screen (or the primary one), or its physical DPI on macOS.
+    Q_INVOKABLE int screenDpi(int streamHeight) const;
+    static int remoteDpi(qreal scale, qreal nativeHeight, int streamHeight);
 
 public slots:
     void setReducedMotion(bool reducedMotion);
