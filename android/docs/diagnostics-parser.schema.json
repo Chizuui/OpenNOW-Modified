@@ -2225,6 +2225,12 @@
                         }
                     ]
                 },
+                "nvstConnections": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/$defs/NvstConnectionInfo"
+                    }
+                },
                 "negotiatedStreamProfile": {
                     "anyOf": [
                         {
@@ -2623,6 +2629,36 @@
             ],
             "additionalProperties": true
         },
+        "NvstConnectionInfo": {
+            "type": "object",
+            "properties": {
+                "ip": {
+                    "type": "string"
+                },
+                "port": {
+                    "type": "integer"
+                },
+                "usage": {
+                    "type": "integer"
+                },
+                "protocol": {
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                }
+            },
+            "required": [
+                "ip",
+                "port",
+                "usage"
+            ],
+            "additionalProperties": true
+        },
         "NegotiatedStreamProfile": {
             "type": "object",
             "properties": {
@@ -2844,6 +2880,9 @@
                     "type": "boolean"
                 },
                 "keyboardModeEnabled": {
+                    "type": "boolean"
+                },
+                "keyboardSprintLock": {
                     "type": "boolean"
                 },
                 "keyboardButtons": {
@@ -3264,6 +3303,15 @@
                             "type": "null"
                         }
                     ]
+                },
+                "opacity": {
+                    "type": "number"
+                },
+                "outlineOpacity": {
+                    "type": "number"
+                },
+                "fullSizeIcon": {
+                    "type": "boolean"
                 }
             },
             "required": [],
