@@ -60,10 +60,13 @@ priv fn cloudmatch_headers(token: str, device_id: str) -> Vec<(str, str)> fails 
     headers
 }
 
-/// A native client identity can provision an RTSPS-only seat even when the request asks for
-/// WebRTC. NVIDIA WebRTC create and resume requests present the desktop browser instead.
+/// YES and NVIDIA provision an RTSPS-only seat for a native client identity even when the request
+/// asks for WebRTC: signaling connects, but no offer ever comes. Their WebRTC create and resume
+/// requests present the desktop browser instead. Other partners keep the native identity.
 priv fn apply_session_client_identity(auth: core_gfn.gfn.AuthSession, mut body: core_app.json.Value, mut headers: Vec<(str, str)>) {
-    if !core_services.text.trim(auth.provider.code).eq_ignore_ascii_case("NVIDIA") || !reported_webrtc_session(body) { return }
+    let code = core_services.text.trim(auth.provider.code)
+    let needs_browser = code.eq_ignore_ascii_case("NVIDIA") || code.eq_ignore_ascii_case("YES")
+    if !needs_browser || !reported_webrtc_session(body) { return }
     set_member(mut body, "sessionRequestData", "clientPlatformName", core_app.json.string("browser"))
     set_header(mut headers, "user-agent", DESKTOP_BROWSER_USER_AGENT)
     set_header(mut headers, "x-nv-client-identity", DESKTOP_BROWSER_USER_AGENT)

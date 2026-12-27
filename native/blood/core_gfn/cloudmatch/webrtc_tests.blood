@@ -84,6 +84,20 @@ priv fn header_value(headers: Vec<(str, str)>, name: str) -> str {
     ""
 }
 
+test "only servers that need it get the browser identity, and only for WebRTC" {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
+        for (provider, mode, browser) in [("YES", "auto", true), (" yes ", "auto", true), ("NVIDIA", "on", true), ("YES", "off", false), ("NVIDIA", "auto", false), ("ALLIANCE", "auto", false)] {
+            let auth = test_auth(provider)
+            let body = body_for("{}", allocation_settings(filled(r#"{"webrtcCompatibilityMode":"@"}"#, [mode]), auth))
+            let headers = cloudmatch_headers("test", "device")?
+            apply_session_client_identity(auth, mut body, mut headers)
+            assert (header_value(headers, "nv-client-type") == "BROWSER") == browser
+            assert (header_value(headers, "nv-client-streamer") == "WEBRTC") == browser
+            assert (at(body, "/sessionRequestData/clientPlatformName") == "\"browser\"") == browser
+        }
+    }
+}
+
 test "session requests keep the classic NVST client identity" {
     let headers = cloudmatch_headers("token", "device-id")?
     assert header_value(headers, "nv-client-type") == "NATIVE"

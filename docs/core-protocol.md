@@ -1561,6 +1561,9 @@ NVST for NVIDIA. `on` explicitly selects WebRTC for either provider; `off` selec
 NVST. Provider selection is resolved in the core before codec validation and
 allocation, not inferred by Qt or changed after allocation. The UI calls it
 **WebRTC compatibility mode** and warns about lower performance than NVST.
+WebRTC create and resume requests for NVIDIA and YES present a desktop browser
+identity, because those servers never send an offer to a native client identity.
+Other partners keep the native identity.
 An older `allianceWebrtcCompatibility: true` preference migrates to `on`; the old
 default `false` migrates to `auto`. The historical boolean remains a compatibility
 alias for explicit on/off writes. Session ownership and authentication remain

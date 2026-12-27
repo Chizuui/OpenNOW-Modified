@@ -2713,13 +2713,18 @@ fn cloudmatch_headers(token: &str, device_id: &str) -> Result<HeaderMap, Service
 }
 
 fn apply_session_client_identity(auth: &AuthSession, body: &mut Value, headers: &mut HeaderMap) {
-    if !auth.provider.code.trim().eq_ignore_ascii_case("NVIDIA") || !reported_webrtc_session(body) {
+    // YES and NVIDIA provision an RTSPS-only seat for a native client identity even
+    // when the request body asks for WebRTC: signaling connects, but no offer ever
+    // comes. Match the desktop browser profile used by Android for WebRTC CREATE and
+    // RESUME. Other partners keep the native identity they are known to accept.
+    let code = auth.provider.code.trim();
+    let needs_browser = ["NVIDIA", "YES"]
+        .iter()
+        .any(|provider| code.eq_ignore_ascii_case(provider));
+    if !needs_browser || !reported_webrtc_session(body) {
         return;
     }
 
-    // A native client identity can provision an RTSPS-only seat even when the
-    // request body asks for WebRTC. Match the desktop browser profile used by
-    // Android for NVIDIA WebRTC CREATE and RESUME.
     const DESKTOP_BROWSER_USER_AGENT: HeaderValue = HeaderValue::from_static(
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
     );
@@ -5615,6 +5620,8 @@ mod tests {
             ("NVIDIA", "on", true),
             ("ALLIANCE", "on", true),
             ("NVIDIA", "off", false),
+            ("YES", "auto", true),
+            ("YES", "off", false),
         ] {
             let (base, server) = session_server_with_capture(
                 vec![(
@@ -5642,7 +5649,7 @@ mod tests {
             let requests = server.join().unwrap();
             assert_eq!(requests.len(), 1);
             assert!(requests[0].starts_with("POST "));
-            assert_browser_identity(&requests[0], webrtc && provider == "NVIDIA");
+            assert_browser_identity(&requests[0], webrtc && provider != "ALLIANCE");
             assert_eq!(
                 created["session"]["transportMode"],
                 if webrtc { "webrtc" } else { "nvst" },
@@ -5800,7 +5807,7 @@ mod tests {
 
     #[test]
     fn alliance_webrtc_restart_retains_owned_transport_when_toggle_and_metadata_are_absent() {
-        for provider in ["NVIDIA", "ALLIANCE"] {
+        for provider in ["NVIDIA", "YES", "ALLIANCE"] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("pending-session-cleanup.json");
             let mut auth = conflict_auth();
@@ -5859,7 +5866,7 @@ mod tests {
             assert_eq!(requests.len(), 3);
             assert!(requests[1].starts_with("PUT "));
             assert_browser_identity(&requests[0], false);
-            assert_browser_identity(&requests[1], provider == "NVIDIA");
+            assert_browser_identity(&requests[1], provider != "ALLIANCE");
             assert_browser_identity(&requests[2], false);
         }
     }
