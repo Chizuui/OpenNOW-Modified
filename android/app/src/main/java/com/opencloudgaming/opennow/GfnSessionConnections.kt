@@ -11,6 +11,7 @@ internal data class GfnSessionConnections(
     val mediaConnectionInfo: MediaConnectionInfo?,
     val bundleConnectionInfo: MediaConnectionInfo?,
     val nativeTransportRequired: Boolean,
+    val nvstConnections: List<NvstConnectionInfo> = emptyList(),
 )
 
 private fun JsonObject.connectionValue(key: String): String? =
@@ -46,8 +47,14 @@ internal fun resolveGfnSessionConnections(
         signalingUrl = url.toString().replaceFirst("https://", "wss://"),
         mediaConnectionInfo = selectedMedia,
         // BUNDLE (17) can have a different NAT mapping from VIDEO (2) on alliance seats.
-        bundleConnectionInfo = media(listOf(17)),
+        bundleConnectionInfo = media(listOf(17), requireIp = true),
         nativeTransportRequired = reportedNativeTransport ?: connection.isRtspSessionConnection(),
+        nvstConnections = connections.mapNotNull { mapping ->
+            val usage = mapping.usage() ?: return@mapNotNull null
+            sessionMediaConnection(mapping)?.takeIf { isSessionIpLiteral(it.ip) }?.let {
+                NvstConnectionInfo(it.ip, it.port, usage, mapping.connectionValue("protocol")?.toIntOrNull())
+            }
+        },
     )
 }
 

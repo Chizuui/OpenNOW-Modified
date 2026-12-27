@@ -220,7 +220,7 @@ YES WebRTC + desktop monitor descriptor (2026-11-02):
   positionY=0, dpi=100`) on YES even when using `NVIDIA_BROWSER_CLOUD_MATCH_IDENTITY`, preserving
   the user's requested ultrawide resolution (`2560x1080`) without clamping.
 
-Official NVST cadence and diagnostics (2026-11-03):
+Official NVST cadence and diagnostics (2026-11-03), superseded on 2026-12-27 by the section below:
 - Official GFN SDP advertises `general.pingIntervalBeforeConnectionMs:500` and
   `general.pingIntervalAfterConnectionMs:500`. OpenNOW used 20 ms before connection and 100 ms
   after; both now follow the advertised 500 ms cadence instead of flooding the alliance peer.
@@ -235,3 +235,25 @@ Official NVST cadence and diagnostics (2026-11-03):
   logging ICE credentials or payloads.
 - Verified with 140 Rust tests, 1 ignored microbenchmark; release APK assembled. Still not verified
   against a live YES seat.
+
+YES seats that name no media peer (2026-12-27), ported from the PC commits 5f7479499, ce1f73077
+and 8d514bb20 of this fork, where YES video plays over NVST:
+- The Rust sources first return to upstream android-native 2d8055fc. That removes the 2026-11-03
+  experiments (500 ms cadence, extra SETUP forms, PLAY before DTLS, a NATT request without the ping
+  payload), which also changed NVIDIA seats and did not make YES answer.
+- A 200 to SETUP without a peer, on a seat that does not offer a unified socket, selects a socket per
+  CloudMatch mapping: video on usage 2, the bundle on the port `general.clientBundlePortUsage`
+  names, by default UDP control (usage 1). Kotlin now passes every mapping with its protocol.
+  Seats that name a peer keep their route.
+- That bundle runs without ICE: DTLS is the first datagram and no STUN or NATT ping is sent. The PC
+  build patches str0m for this. Android keeps the crates.io str0m and answers its ICE checks
+  locally (`answer_ice_locally`), so no vendored copy is needed.
+- Ping falls back to the control connection: the WebSocket pong, or the kernel's TCP round trip when
+  the seat never answers one. Loopback tests cover the pong; TCP_INFO is only compiled so far.
+- The PC reordering fix does not apply: it is in a bandwidth estimator that Android does not have.
+  Android reports packet counts per 50 ms, as the PC build also does. A packet that arrives late but
+  in the same interval is not a loss; one that crosses the boundary counts once in the earlier one.
+- Diagnostics show the route, `bundle_port_usage`, `bundleIce`, the ping source and the number of
+  packets requested again and recovered. Ports only, no addresses.
+
+Not verified on a live YES or NVIDIA seat with the Android build.

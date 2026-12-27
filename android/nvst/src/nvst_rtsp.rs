@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::io::ErrorKind;
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,7 @@ const SETUP_PEER_RETRY_DELAY: Duration = Duration::from_secs(3);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
+const CONTROL_PING_EXPIRY: Duration = Duration::from_secs(5);
 const MAX_STREAM_BITRATE_MBPS: u64 = 200;
 // GeForce NOW 2.0.87.131 reports video[0].timeoutLengthMs=8000 and
 // video[0].sendFrameTimeoutMs=7000. Waiting sixty seconds left a dead Mjolnir media leg on screen
@@ -61,62 +63,29 @@ struct VideoSetup {
     response: RtspResponse,
     peer: (String, u16),
     bundle_fallback: bool,
-    trace: String,
 }
 
 struct SweepFailure {
     error: NvstRtspError,
     peerless_200: Option<Box<RtspResponse>>,
-    trace: String,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 struct BundleEndpoint<'a> {
     ip: &'a str,
     port: u32,
     source: &'static str,
 }
 
-/// CloudMatch connection usages, in the order YES partners publish them.
-fn connection_usage_map(context: &SessionContext) -> String {
-    let mut usages: Vec<String> = context
-        .session
-        .connection_info
-        .iter()
-        .flatten()
-        .map(|connection| format!("{}:{}/{}", connection.usage, connection.ip.as_deref().unwrap_or("-"), connection.port))
-        .collect();
-    usages.sort();
-    if let Some(mci) = context.extra.get("mediaConnectionInfo") {
-        usages.push(format!("mediaConnectionInfo={mci}"));
-    }
-    usages.join(" ")
-}
-
-/// Resolves the ICE/DTLS bundle peer: CloudMatch BUNDLE (usage 17).
+/// Resolves the ICE/DTLS bundle peer the way GFN's `getBundlePortNumber` does: the
+/// CloudMatch BUNDLE connection (usage 17) wins over the VIDEO one (usage 2), which
+/// alliance seats publish as a separate NAT mapping.
 fn bundle_endpoint(context: &SessionContext) -> Option<BundleEndpoint<'_>> {
-    context
-        .session
-        .connection_info
-        .iter()
-        .flatten()
-        .find_map(|connection| {
-            if connection.usage != 17 || !(1..=65535).contains(&connection.port) {
-                return None;
-            }
-            // YES publishes usage-17 as a bare port with `ip: null`; the bundle
-            // socket targets the seat host. Requiring an IP here silently made us
-            // reuse the usage-2 video port for DTLS, which the streamer ignores.
-            let ip = match connection.ip.as_deref() {
-                Some(ip) if ip.parse::<IpAddr>().is_ok() => ip,
-                _ => context.session.server_ip.as_str(),
-            };
-            ip.parse::<IpAddr>().ok()?;
-            Some(BundleEndpoint {
-                ip,
-                port: connection.port,
-                source: "cloudmatch-bundle",
-            })
+    cloudmatch_endpoint(context, CLOUDMATCH_BUNDLE_USAGE)
+        .map(|(ip, port)| BundleEndpoint {
+            ip,
+            port: u32::from(port),
+            source: "cloudmatch-bundle",
         })
         .or_else(|| {
             context
@@ -129,26 +98,15 @@ fn bundle_endpoint(context: &SessionContext) -> Option<BundleEndpoint<'_>> {
                     source: "cloudmatch-media",
                 })
         })
-        .or_else(|| {
-            // YES excludes usage-17 from connectionInfo and puts the media peer at
-            // top-level context extra as "mediaConnectionInfo" ({"ip","port"}).
-            let mci = context.extra.get("mediaConnectionInfo")?;
-            let ip = mci.get("ip")?.as_str()?;
-            let port = mci.get("port")?.as_u64()? as u16;
-            (1..=65535).contains(&port)
-                .then_some(())
-                .and_then(|()| ip.parse::<IpAddr>().ok())
-                .map(|_| BundleEndpoint {
-                    ip,
-                    port: u32::from(port),
-                    source: "cloudmatch-media-extra",
-                })
-        })
 }
 
-/// Resolves the dedicated video peer: CloudMatch VIDEO (usage 2). The official
-/// client keeps this on its own socket/port pair from the DTLS bundle peer.
-fn video_endpoint(context: &SessionContext) -> Option<BundleEndpoint<'_>> {
+const CLOUDMATCH_PROTOCOL_TCP: u32 = 1;
+const CLOUDMATCH_CONTROL_USAGE: u32 = 1;
+const CLOUDMATCH_VIDEO_USAGE: u32 = 2;
+const CLOUDMATCH_AUDIO_USAGE: u32 = 3;
+const CLOUDMATCH_BUNDLE_USAGE: u32 = 17;
+
+fn cloudmatch_endpoint(context: &SessionContext, usage: u32) -> Option<(&str, u16)> {
     context
         .session
         .connection_info
@@ -156,29 +114,42 @@ fn video_endpoint(context: &SessionContext) -> Option<BundleEndpoint<'_>> {
         .flatten()
         .find_map(|connection| {
             let ip = connection.ip.as_deref()?;
-            (connection.usage == 2
-                && (1..=65535).contains(&connection.port)
+            let port = u16::try_from(connection.port)
+                .ok()
+                .filter(|port| *port != 0)?;
+            (connection.usage == usage
+                && connection.protocol != Some(CLOUDMATCH_PROTOCOL_TCP)
                 && ip.parse::<IpAddr>().is_ok())
-            .then_some(BundleEndpoint {
-                ip,
-                port: connection.port,
-                source: "cloudmatch-video",
-            })
-        })
-        .or_else(|| {
-            let mci = context.extra.get("mediaConnectionInfo")?;
-            let ip = mci.get("ip")?.as_str()?;
-            let port = mci.get("port")?.as_u64()? as u16;
-            if !(1..=65535).contains(&port) || ip.parse::<IpAddr>().is_err() {
-                return None;
-            }
-            Some(BundleEndpoint {
-                ip,
-                port: u32::from(port),
-                source: "cloudmatch-video-extra",
-            })
+            .then_some((ip, port))
         })
 }
+
+struct SeparateEndpoints<'a> {
+    video: (&'a str, u16),
+    bundle: (&'a str, u16),
+}
+
+/// The peers of a seat that names none in SETUP but maps its ports one by one in
+/// CloudMatch, as YES does. The official client then uses a socket for each, and
+/// sends DTLS on the bundle port at once: no ICE runs there. Which port carries the
+/// bundle is the offer's `clientBundlePortUsage`, in NVST's own numbering, and its
+/// default 0 is the UDP control port, not CloudMatch's BUNDLE one.
+fn separate_endpoints<'a>(
+    context: &'a SessionContext,
+    describe: &str,
+) -> Option<SeparateEndpoints<'a>> {
+    let usage = match sdp_attribute(describe, "general.clientBundlePortUsage").as_deref() {
+        None | Some("" | "0") => CLOUDMATCH_CONTROL_USAGE,
+        Some("1") => CLOUDMATCH_VIDEO_USAGE,
+        Some("2") => CLOUDMATCH_AUDIO_USAGE,
+        Some("7") => CLOUDMATCH_BUNDLE_USAGE,
+        Some(_) => return None,
+    };
+    let bundle = cloudmatch_endpoint(context, usage)?;
+    let video = cloudmatch_endpoint(context, CLOUDMATCH_VIDEO_USAGE)?;
+    (video != bundle).then_some(SeparateEndpoints { video, bundle })
+}
+
 impl RtspClient {
     #[allow(clippy::too_many_arguments)]
     fn setup_video(
@@ -187,24 +158,16 @@ impl RtspClient {
         target: &str,
         headers: &[(&str, String)],
         client_port: u16,
-        source: Option<IpAddr>,
-        server_ip: Option<IpAddr>,
-        mapped: Option<SocketAddr>,
         bundle_video_peer: Option<(String, u16)>,
-        unified_socket: bool,
     ) -> Result<VideoSetup, NvstRtspError> {
         self.setup_video_with_retry(
             control,
             target,
             headers,
             client_port,
-            source,
-            server_ip,
-            mapped,
             SETUP_PEER_RETRY_ROUNDS,
             SETUP_PEER_RETRY_DELAY,
             bundle_video_peer,
-            unified_socket,
         )
     }
 
@@ -215,47 +178,46 @@ impl RtspClient {
         target: &str,
         headers: &[(&str, String)],
         client_port: u16,
-        source: Option<IpAddr>,
-        server_ip: Option<IpAddr>,
-        mapped: Option<SocketAddr>,
         max_peer_retries: u32,
         peer_retry_delay: Duration,
         bundle_video_peer: Option<(String, u16)>,
-        unified_socket: bool,
     ) -> Result<VideoSetup, NvstRtspError> {
         // A rig whose video streamer is still starting answers SETUP with 200
         // but no Transport peer yet. Re-sweep on a bounded pace then: the
         // official client negotiates through progress callbacks instead of
         // one fast burst. Pure rejections (400/404/459+) mean the forms are
         // wrong for this server, so those still fail immediately.
-        let candidates = video_setup_candidates(control, target, unified_socket);
+        let candidates = video_setup_candidates(control, target);
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         let mut headers = headers.to_vec();
         headers.push(("Transport", String::new()));
         let transport_index = headers.len() - 1;
         let mut round = 0u32;
         let mut peerless_200_seen = false;
-        let mut last_peerless = None;
-        let mut last_trace;
         loop {
             match self.setup_video_sweep(
                 &candidates,
                 &mut headers,
                 transport_index,
                 client_port,
-                source,
-                server_ip,
-                mapped,
-                bundle_video_peer.as_ref(),
                 &deadline,
-                unified_socket,
             ) {
                 Ok(setup) => return Ok(setup),
                 Err(failure) => {
-                    last_trace = failure.trace;
                     if let Some(response) = failure.peerless_200 {
                         peerless_200_seen = true;
-                        last_peerless = Some(response);
+                        if let Some(peer) = bundle_video_peer.clone() {
+                            opennow_streamer_protocol::log::log_line(
+                                "WARN",
+                                "rtsps",
+                                "video-peer-fallback source=cloudmatch-bundle",
+                            );
+                            return Ok(VideoSetup {
+                                response: *response,
+                                peer,
+                                bundle_fallback: true,
+                            });
+                        }
                     }
                     let mut error = failure.error;
                     if error.code != "missing-video-peer" {
@@ -266,21 +228,6 @@ impl RtspClient {
                         }
                     }
                     if round >= max_peer_retries {
-                        if let (Some(peer), Some(response)) =
-                            (bundle_video_peer, last_peerless.take())
-                        {
-                            opennow_streamer_protocol::log::log_line(
-                                "WARN",
-                                "rtsps",
-                                "video-peer-fallback source=cloudmatch-bundle",
-                            );
-                            return Ok(VideoSetup {
-                                response: *response,
-                                peer,
-                                bundle_fallback: true,
-                                trace: last_trace,
-                            });
-                        }
                         return Err(error);
                     }
                     round += 1;
@@ -310,71 +257,23 @@ impl RtspClient {
         headers: &mut [(&str, String)],
         transport_index: usize,
         client_port: u16,
-        source: Option<IpAddr>,
-        server_ip: Option<IpAddr>,
-        mapped: Option<SocketAddr>,
-        peer: Option<&(String, u16)>,
         deadline: &Instant,
-        unified_socket: bool,
     ) -> Result<VideoSetup, SweepFailure> {
         let mut last_status = 0;
-        let mut peerless_200 = None;
-        let mut form_trace = String::new();
-        let source_suffix = source.map(|ip| format!(";source={ip}")).unwrap_or_default();
-        let mapped_suffix = mapped
-            .map(|addr| {
-                format!(
-                    ";X-GS-ServerPort={}-{};destination={}",
-                    addr.port(),
-                    addr.port().saturating_add(1),
-                    addr.ip()
-                )
-            })
-            .unwrap_or_default();
-        let dest_suffix = peer.map(|(ip, port)| {
+        for transport in [
+            String::new(),
             format!(
-                ";destination={ip};X-GS-ServerPort={port}-{port1}",
-                ip = ip,
-                port = port,
-                port1 = port.saturating_add(1)
-            )
-        })
-        .unwrap_or_default();
-        let mut transports = Vec::new();
-        if !mapped_suffix.is_empty() {
-            transports.push(format!(
-                "unicast;X-GS-ClientPort={client_port}-{}{source_suffix}{mapped_suffix}{dest_suffix}",
+                "unicast;X-GS-ClientPort={client_port}-{}",
                 client_port.saturating_add(1)
-            ));
-            transports.push(format!(
-                "RTP/AVP/UDP;unicast;client_port={client_port}-{}{source_suffix}{mapped_suffix}{dest_suffix}",
-                client_port.saturating_add(1)
-            ));
-        }
-        transports.push(format!(
-            "unicast;X-GS-ClientPort={client_port}-{}{source_suffix}{dest_suffix}",
-            client_port.saturating_add(1)
-        ));
-        transports.push(format!(
-            "RTP/AVP/UDP;unicast;client_port={client_port}-{}{source_suffix}{dest_suffix}",
-            client_port.saturating_add(1)
-        ));
-        transports.push(String::new());
-        if source.is_none() && mapped.is_none() && peer.is_none() {
-            transports.rotate_right(1);
-        }
-        let transport_forms = transports.len();
-        for transport in transports {
+            ),
+        ] {
             let transport_form = if transport.is_empty() {
                 "empty"
             } else {
                 "client-udp"
             };
             headers[transport_index].1 = transport;
-            let mut last_headers = String::new();
-            let mut last_transport = String::new();
             for (index, candidate) in candidates.iter().enumerate() {
-                let candidate_trace;
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     return Err(SweepFailure {
@@ -383,7 +282,6 @@ impl RtspClient {
                             "RTSPS video SETUP timed out",
                         ),
                         peerless_200: None,
-                        trace: form_trace.clone(),
                     });
                 }
                 let response = self
@@ -391,22 +289,10 @@ impl RtspClient {
                     .map_err(|error| SweepFailure {
                         error,
                         peerless_200: None,
-                        trace: form_trace.clone(),
                     })?;
                 let transport = header_value(&response, "transport");
-                last_headers = response
-                    .headers
-                    .keys()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .join("|");
-                last_transport = transport.map(describe_transport).unwrap_or_default();
-                candidate_trace = format!(
-                    "form={transport_form} status={} headers=[{last_headers}] transport={last_transport}",
-                    response.status
-                );
                 let peer = transport
-                    .and_then(|transport| parse_video_peer(transport, server_ip))
+                    .and_then(parse_video_peer)
                     .filter(|(ip, _)| ip.parse::<IpAddr>().is_ok());
                 opennow_streamer_protocol::log::log_line(
                     "INFO",
@@ -430,20 +316,24 @@ impl RtspClient {
                                 response,
                                 peer,
                                 bundle_fallback: false,
-                                trace: format!("{form_trace}{candidate_trace}"),
                             });
                         }
-                        // A peerless 200 means the server accepted the form but
-                        // did not assign a Transport peer. An empty Transport is
-                        // commonly answered this way on YES; try the explicit
-                        // client-port form before falling back to CloudMatch.
-                        peerless_200.get_or_insert(Box::new(response));
-                        // On unified rigs the control SETUP may also be
-                        // peerless; keep trying the video spellings. Other
-                        // rigs stop here to avoid poisoning the session.
-                        if !unified_socket {
-                            break;
-                        }
+                        // 200 without a peer: stop sweeping immediately. Live
+                        // alliance rigs accept the first SETUP but poison the
+                        // session once further forms are tried (later rounds
+                        // degrade to pure 400s and ANNOUNCE is then rejected),
+                        // while a single SETUP followed by ANNOUNCE succeeds.
+                        // Every observed working session peers on its first
+                        // 200, so stopping here changes nothing for them.
+                        return Err(SweepFailure {
+                            error: NvstRtspError::new(
+                                "missing-video-peer",
+                                format!(
+                                    "SETUP stopped after a peerless 200 without a usable NVST video peer (last status {last_status})",
+                                ),
+                            ),
+                            peerless_200: Some(Box::new(response)),
+                        });
                     }
                     400 | 404 | 459 | 460 | 461 => {}
                     _ => {
@@ -453,37 +343,20 @@ impl RtspClient {
                                 format!("SETUP failed with status {}", response.status),
                             ),
                             peerless_200: None,
-                            trace: format!("{form_trace}{candidate_trace}"),
                         });
                     }
                 }
             }
-            form_trace.push_str(&format!(
-                "form={transport_form} status={last_status} headers=[{last_headers}] transport={last_transport}; "
-            ));
-        }
-        if let Some(response) = peerless_200 {
-            return Err(SweepFailure {
-                error: NvstRtspError::new(
-                    "missing-video-peer",
-                    format!(
-                        "SETUP returned a peerless 200 and no client-port Transport peer (last status {last_status}) {form_trace}",
-                    ),
-                ),
-                peerless_200: Some(response),
-                trace: form_trace,
-            });
         }
         Err(SweepFailure {
             error: NvstRtspError::new(
                 "nvst-rtsp-failed",
                 format!(
-                    "SETUP did not return a usable NVST video peer after {} URI forms and {transport_forms} Transport forms (last status {last_status})",
+                    "SETUP did not return a usable NVST video peer after {} URI forms and 2 Transport forms (last status {last_status})",
                     candidates.len(),
                 ),
             ),
             peerless_200: None,
-            trace: form_trace,
         })
     }
 
@@ -710,6 +583,26 @@ fn rtsp_connect_error(error: &tungstenite::Error) -> NvstRtspError {
     )
 }
 
+/// Round trip of the control connection, shared with the stats loop.
+#[derive(Clone, Default)]
+pub(crate) struct NvstControlPing {
+    sample: Arc<Mutex<Option<(Instant, Duration)>>>,
+}
+
+impl NvstControlPing {
+    pub(crate) fn ping_ms(&self, now: Instant) -> Option<f64> {
+        let (received_at, elapsed) = (*self.sample.lock().ok()?)?;
+        (now.saturating_duration_since(received_at) < CONTROL_PING_EXPIRY)
+            .then_some(elapsed.as_secs_f64() * 1000.0)
+    }
+
+    fn record(&self, elapsed: Option<Duration>) {
+        if let Ok(mut sample) = self.sample.lock() {
+            *sample = elapsed.map(|elapsed| (Instant::now(), elapsed));
+        }
+    }
+}
+
 pub struct PreparedNvstRtspSession {
     client: Option<RtspClient>,
     target: String,
@@ -719,11 +612,16 @@ pub struct PreparedNvstRtspSession {
     announce_body: String,
     announced: bool,
     owns_session: bool,
+    control_ping: NvstControlPing,
+    pub(crate) route_summary: String,
     pub handoff: Value,
-    pub setup_trace: String,
 }
 
 impl PreparedNvstRtspSession {
+    pub(crate) fn control_ping(&self) -> NvstControlPing {
+        self.control_ping.clone()
+    }
+
     pub fn announce(&mut self) -> Result<(), NvstRtspError> {
         if self.announced {
             return Ok(());
@@ -777,6 +675,7 @@ impl PreparedNvstRtspSession {
             self.target.clone(),
             self.common_headers.clone(),
             self.rtsp_session.clone(),
+            self.control_ping.clone(),
         )
     }
 }
@@ -808,6 +707,7 @@ impl ActiveNvstRtspSession {
         _target: String,
         _common_headers: Vec<(&'static str, String)>,
         _rtsp_session: String,
+        control_ping: NvstControlPing,
     ) -> Result<Self, NvstRtspError> {
         set_read_timeout(&mut client.socket, Duration::from_millis(100));
         let (control, receiver) = mpsc::channel();
@@ -815,24 +715,45 @@ impl ActiveNvstRtspSession {
             .name("opennow-nvst-rtsps".to_owned())
             .spawn(move || {
                 let mut last_ping = Instant::now();
+                let mut outstanding = false;
+                let mut ping_sequence = 0_u64;
+                let mut answers_pings = false;
                 loop {
                     if receiver.try_recv().is_ok() {
                         let _ = client.socket.close(None);
                         break;
                     }
                     if last_ping.elapsed() >= KEEPALIVE_INTERVAL {
+                        if outstanding {
+                            // Alliance seats leave pings unanswered, but their TCP stack still
+                            // acknowledges each one.
+                            control_ping.record(
+                                tcp_stream(&client.socket)
+                                    .filter(|_| !answers_pings)
+                                    .and_then(tcp_round_trip),
+                            );
+                        }
+                        ping_sequence = ping_sequence.wrapping_add(1);
+                        last_ping = Instant::now();
                         if client
                             .socket
-                            .send(Message::Ping(Vec::new().into()))
+                            .send(Message::Ping(ping_sequence.to_be_bytes().to_vec().into()))
                             .is_err()
                         {
                             break;
                         }
-                        last_ping = Instant::now();
+                        outstanding = true;
                     }
                     match client.socket.read() {
                         Ok(Message::Ping(bytes)) => {
                             let _ = client.socket.send(Message::Pong(bytes));
+                        }
+                        Ok(Message::Pong(bytes))
+                            if outstanding && bytes.as_ref() == ping_sequence.to_be_bytes() =>
+                        {
+                            outstanding = false;
+                            answers_pings = true;
+                            control_ping.record(Some(last_ping.elapsed()));
                         }
                         Ok(Message::Close(_)) => break,
                         Ok(_) => {}
@@ -926,59 +847,6 @@ fn try_signalling_endpoints<T>(
     Err(last_error)
 }
 
-fn remote_ip(target: &str) -> Option<IpAddr> {
-    let host = target
-        .strip_prefix("rtsps://")
-        .or_else(|| target.strip_prefix("rtsp://"))
-        .unwrap_or(target)
-        .split('/')
-        .next()?;
-    host.to_socket_addrs().ok()?.next().map(|addr| addr.ip())
-}
-
-fn local_udp_source(target: &str) -> Option<IpAddr> {
-    let remote = remote_ip(target)?;
-    let bind = if remote.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
-    let socket = UdpSocket::bind(bind).ok()?;
-    socket.connect((remote, 9)).ok()?;
-    Some(socket.local_addr().ok()?.ip())
-}
-
-fn stun_server(context: &SessionContext) -> Option<SocketAddr> {
-    let servers = context
-        .session
-        .extra
-        .get("iceServers")
-        .or_else(|| context.extra.get("iceServers"))?
-        .as_array()?;
-    for server in servers {
-        let Some(urls) = server
-            .get("urls")
-            .or_else(|| server.get("url"))
-            .or_else(|| server.get("uri"))
-        else {
-            continue;
-        };
-        let candidates: Vec<&str> = match urls {
-            Value::String(url) => vec![url.as_str()],
-            Value::Array(urls) => urls.iter().filter_map(Value::as_str).collect(),
-            _ => continue,
-        };
-        for url in candidates {
-            let Some(host) = url
-                .strip_prefix("stun:")
-                .or_else(|| url.strip_prefix("stun://"))
-            else {
-                continue;
-            };
-            if let Some(addr) = host.to_socket_addrs().ok().and_then(|mut addrs| addrs.next()) {
-                return Some(addr);
-            }
-        }
-    }
-    None
-}
-
 fn prepare_nvst_endpoint(
     context: &SessionContext,
     bundle: &mut ReservedNvstBundle,
@@ -1042,9 +910,6 @@ fn prepare_nvst_endpoint(
     let described_ping_version = sdp_attribute(&describe.body, "general.pingVersion")
         .and_then(|value| value.parse::<u8>().ok())
         .unwrap_or(6);
-    let described_bundle_port = sdp_attribute(&describe.body, "general.serverBundlePort")
-        .and_then(|value| value.parse::<u16>().ok())
-        .filter(|port| *port != 0);
     let remote_ufrag = sdp_attribute(&describe.body, "general.iceUserNameFragmentV2")
         .or_else(|| sdp_attribute(&describe.body, "general.iceUsernameFragment"));
     let remote_password = sdp_attribute(&describe.body, "general.icePasswordV2")
@@ -1065,46 +930,19 @@ fn prepare_nvst_endpoint(
     setup_headers.push(("Session", rtsp_session.clone()));
     setup_headers.push(("x-nv-ping", described_ping_version.to_string()));
     let endpoint = bundle_endpoint(context);
-    if let Some(ep) = &endpoint {
-        opennow_streamer_protocol::log::log_line(
-            "INFO",
-            "rtsps",
-            &format!("bundle_endpoint ip={} port={} source={}", ep.ip, ep.port, ep.source),
-        );
-    } else {
-        opennow_streamer_protocol::log::log_line("INFO", "rtsps", "bundle_endpoint none");
-    }
-    if let Some(mci) = context.extra.get("mediaConnectionInfo") {
-        opennow_streamer_protocol::log::log_line(
-            "INFO",
-            "rtsps",
-            &format!("mediaConnectionInfo extra={}", mci),
-        );
-    } else {
-        opennow_streamer_protocol::log::log_line("INFO", "rtsps", "mediaConnectionInfo extra missing");
-    }
     let described_unified_socket = sdp_attribute(&describe.body, "general.enableUnifiedSocket")
         .and_then(|value| value.parse::<u32>().ok())
         .is_some_and(|value| value != 0);
-    let video_endpoint = video_endpoint(context);
-    if let Some(ep) = &video_endpoint {
-        opennow_streamer_protocol::log::log_line(
-            "INFO",
-            "rtsps",
-            &format!("video_endpoint ip={} port={} source={}", ep.ip, ep.port, ep.source),
-        );
-    } else {
-        opennow_streamer_protocol::log::log_line("INFO", "rtsps", "video_endpoint none");
-    }
-    opennow_streamer_protocol::log::log_line(
-        "INFO",
-        "rtsps",
-        &format!(
-            "cloudmatch usages=[{}] sdpBundlePort={:?} sdpVideoPort={:?}",
-            connection_usage_map(context),
-            described_bundle_port,
-            sdp_attribute(&describe.body, "general.serverVideoPort"),
-        ),
+    let offered = |name| {
+        sdp_attribute(&describe.body, name)
+            .and_then(|value| value.parse::<u32>().ok())
+            .map_or_else(|| "absent".to_owned(), |value| value.to_string())
+    };
+    let offer_summary = format!(
+        "offeredUnifiedSocket={described_unified_socket} bundle_port_usage={} nack_offer={}/v{}",
+        offered("general.clientBundlePortUsage"),
+        offered("video[0].enableRtpNack"),
+        offered("video[0].rtpNackVersion"),
     );
     let bundle_video_peer = endpoint.and_then(|endpoint| {
         let port = u16::try_from(endpoint.port)
@@ -1113,28 +951,10 @@ fn prepare_nvst_endpoint(
         endpoint.ip.parse::<IpAddr>().ok()?;
         Some((endpoint.ip.to_owned(), port))
     });
-    let mapped = stun_server(context)
-        .or_else(|| {
-            "stun.l.google.com:19302"
-                .to_socket_addrs()
-                .ok()
-                .and_then(|mut addrs| addrs.next())
-        })
-        .and_then(|server| {
-            bundle
-                .discover_mapped_addr(server, Duration::from_millis(900))
-                .ok()
-        });
-    opennow_streamer_protocol::log::log_line(
-        "INFO",
-        "rtsps",
-        &format!("stun-mapping present={}", mapped.is_some()),
-    );
     let VideoSetup {
         response: setup,
         peer: (video_peer_ip, video_peer_port),
         bundle_fallback,
-        trace: setup_trace,
     } = client.setup_video(
         &video_control,
         &target,
@@ -1144,37 +964,15 @@ fn prepare_nvst_endpoint(
         } else {
             mjolnir_port
         },
-        local_udp_source(&target),
-        remote_ip(&target),
-        mapped,
         bundle_video_peer,
-        described_unified_socket,
     )?;
-    // SETUP returns the streamer's real bundle destination. A peerless 200 is
-    // common on YES: the SDP still names the bundle UDP port on the seat host,
-    // which is authoritative; CloudMatch mappings are the last fallback.
-    let sdp_bundle_peer = described_bundle_port.and_then(|port| {
-        context
-            .session
-            .server_ip
-            .parse::<IpAddr>()
-            .ok()
-            .map(|ip| (ip.to_string(), u32::from(port)))
-    });
-    let (bundle_peer_ip, bundle_peer_port, bundle_source) = if bundle_fallback {
-        sdp_bundle_peer
-            .map(|(ip, port)| (ip, port, "sdp"))
-            .or_else(|| {
-                endpoint.map(|endpoint| (endpoint.ip.to_owned(), endpoint.port, "cloudmatch"))
-            })
-            .unwrap_or((video_peer_ip.clone(), u32::from(video_peer_port), "setup"))
-    } else {
-        (
-            video_peer_ip.clone(),
-            u32::from(video_peer_port),
-            "setup",
-        )
-    };
+    let separate = separate_endpoints(context, &describe.body)
+        .filter(|_| bundle_fallback && !described_unified_socket);
+    let (bundle_peer_ip, bundle_peer_port) = separate
+        .as_ref()
+        .map(|endpoints| (endpoints.bundle.0, u32::from(endpoints.bundle.1)))
+        .or_else(|| endpoint.map(|endpoint| (endpoint.ip, endpoint.port)))
+        .unwrap_or((&video_peer_ip, u32::from(video_peer_port)));
     let bundle_peer_port = u16::try_from(bundle_peer_port)
         .ok()
         .filter(|port| *port != 0)
@@ -1187,16 +985,12 @@ fn prepare_nvst_endpoint(
         .map_err(|_| {
             NvstRtspError::new("invalid-media-peer", "NVST media peer is not an IP address")
         })?;
-    // A peerless SETUP is normal on YES and does NOT mean the two flows share one
-    // socket: the official client keeps 49006 for DTLS/SRTP (bundle, usage 17)
-    // and 49005 for STUN + raw RTP video (usage 2). Verified by a live PCAP:
-    // 49006<->:12114 DTLS and 49005<->:12334 STUN then RTP pt=0x71 carrying the
-    // 0x4753 "GS" extension. Only an SDP unified-socket flag may collapse them.
-    let unified_socket = described_unified_socket;
-    let (video_peer_ip, video_peer_port) = if unified_socket {
+    let bundle_ice = separate.is_none();
+    let unified_socket = described_unified_socket || (bundle_fallback && bundle_ice);
+    let (video_peer_ip, video_peer_port) = if let Some(endpoints) = &separate {
+        (endpoints.video.0.to_owned(), endpoints.video.1)
+    } else if unified_socket {
         (bundle_peer.ip().to_string(), bundle_peer.port())
-    } else if let Some(video) = video_endpoint {
-        (video.ip.to_owned(), video.port as u16)
     } else {
         (video_peer_ip, video_peer_port)
     };
@@ -1213,13 +1007,17 @@ fn prepare_nvst_endpoint(
                 format!("Could not select the local route to the NVST media peer: {error}"),
             )
         })?;
-    opennow_streamer_protocol::log::log_line(
-        "INFO",
-        "transport",
-        &format!(
-            "NVST media route local={local_address} bundlePort={client_port} videoPort={video_local_port} bundlePeer={bundle_peer} videoPeer={video_peer_ip}:{video_peer_port} unifiedSocket={unified_socket}"
-        ),
+    let bundle_source = if separate.is_some() {
+        "cloudmatch-separate"
+    } else {
+        endpoint.map_or("setup", |endpoint| endpoint.source)
+    };
+    // Ports only: diagnostics are shared, so they must not name the seat or this device.
+    let route_summary = format!(
+        "NVST media route source={bundle_source} bundlePort={client_port} videoPort={video_local_port} bundlePeerPort={} videoPeerPort={video_peer_port} unifiedSocket={unified_socket} bundleIce={bundle_ice} {offer_summary}",
+        bundle_peer.port()
     );
+    opennow_streamer_protocol::log::log_line("INFO", "transport", &route_summary);
     let setup_ping_payload = header_value(&setup, "x-nv-ping-payload").map(ToOwned::to_owned);
     let ping_version = header_value(&setup, "x-nv-ping")
         .and_then(|value| value.parse::<u8>().ok())
@@ -1230,7 +1028,19 @@ fn prepare_nvst_endpoint(
             "SETUP selected ping version 6 without an X-Nv-Ping-Payload",
         ));
     }
-    let remote_ufrag = remote_ufrag.ok_or_else(|| {
+    let remote_ufrag = if alliance::enabled(context) {
+        alliance::remote_ufrag(&describe.body, setup_ping_payload.as_deref(), ping_version)
+    } else {
+        resolve_remote_ufrag(
+            setup_ping_payload.as_deref(),
+            remote_ufrag.as_deref(),
+            ping_version,
+            sdp_attribute(&describe.body, "general.serverBundlePort")
+                .and_then(|value| value.parse::<u16>().ok())
+                .filter(|port| *port != 0),
+        )
+    }
+    .ok_or_else(|| {
         NvstRtspError::new(
             "missing-ice-credentials",
             "NVST negotiation did not provide a remote ICE username fragment",
@@ -1262,6 +1072,7 @@ fn prepare_nvst_endpoint(
         "packetSize":1280,
         "mjolnirUdpPort":(!unified_socket).then_some(mjolnir_port),
         "unifiedSocket":unified_socket,
+        "bundleIce":bundle_ice,
         "videoPeerIp":video_peer_ip,
         "videoPeerPort":video_peer_port,
         "srtpAesKeyHex":key,
@@ -1283,14 +1094,12 @@ fn prepare_nvst_endpoint(
     });
     handoff["bundlePeerIp"] = json!(bundle_peer.ip().to_string());
     handoff["bundlePeerPort"] = json!(bundle_peer.port());
-    handoff["bundleSource"] = json!(bundle_source);
     opennow_streamer_protocol::log::log_line(
         "INFO",
         "nvst-handoff",
         &format!(
-            "video_local_port={video_local_port} bundle_local_port={client_port} video_peer_port={video_peer_port} bundle_peer_port={} unified_socket={unified_socket} bundle_source={} rtcp_on_sctp={rtcp_on_sctp}",
-            bundle_peer.port(),
-            endpoint.map_or("setup", |endpoint| endpoint.source)
+            "video_local_port={video_local_port} bundle_local_port={client_port} video_peer_port={video_peer_port} bundle_peer_port={} unified_socket={unified_socket} bundle_source={bundle_source} rtcp_on_sctp={rtcp_on_sctp}",
+            bundle_peer.port()
         ),
     );
 
@@ -1320,8 +1129,9 @@ fn prepare_nvst_endpoint(
         announce_body,
         announced: false,
         owns_session: true,
+        control_ping: NvstControlPing::default(),
+        route_summary,
         handoff,
-        setup_trace,
     })
 }
 
@@ -1457,9 +1267,8 @@ fn build_announce(context: &SessionContext, params: AnnounceParams<'_>) -> Strin
         "a=x-nv-bwe.useOwdCongestionControl:1".to_owned(),
         "a=x-nv-general.rtspWebSocketPerConnection:1".to_owned(),
         "a=x-nv-general.enetControlChannel.mtuSize:1191".to_owned(),
-        // Match GFN's advertised 500 ms cadence instead of flooding the peer.
-        "a=x-nv-general.pingIntervalBeforeConnectionMs:500".to_owned(),
-        "a=x-nv-general.pingIntervalAfterConnectionMs:500".to_owned(),
+        "a=x-nv-general.pingIntervalBeforeConnectionMs:20".to_owned(),
+        "a=x-nv-general.pingIntervalAfterConnectionMs:100".to_owned(),
         "a=x-nv-runtime.audioSrtp:0".to_owned(),
         "a=x-nv-runtime.micSrtp:0".to_owned(),
         "a=x-nv-runtime.mouseCursorCapture:3".to_owned(),
@@ -1838,20 +1647,9 @@ fn official_video_setup_control(control: &str) -> String {
     }
 }
 
-fn video_setup_candidates(control: &str, target: &str, unified_socket: bool) -> Vec<String> {
-    // Unified-socket rigs assign the single bundle peer to the control
-    // stream; video is carried on it after PLAY. Bifrost's signaling handler
-    // explicitly sets up a control stream for this mode.
-    let mut candidates = if unified_socket {
-        vec!["streamid=control".to_owned()]
-    } else {
-        Vec::new()
-    };
-    let video = official_video_setup_control(control);
-    if !candidates.contains(&video) {
-        candidates.push(video);
-    }
-    if !candidates.iter().any(|candidate| candidate == control) {
+fn video_setup_candidates(control: &str, target: &str) -> Vec<String> {
+    let mut candidates = vec![official_video_setup_control(control)];
+    if candidates[0] != control {
         candidates.push(control.to_owned());
     }
     for index in 0..candidates.len() {
@@ -1872,22 +1670,7 @@ fn video_setup_candidates(control: &str, target: &str, unified_socket: bool) -> 
     candidates
 }
 
-fn describe_transport(transport: &str) -> String {
-    transport
-        .split([';', ','])
-        .map(|part| {
-            let part = part.trim();
-            if part.starts_with("source=") || part.starts_with("destination=") {
-                format!("{}=<ip>", part.split('=').next().unwrap_or(part))
-            } else {
-                part.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(";")
-}
-
-fn parse_video_peer(transport: &str, fallback_ip: Option<IpAddr>) -> Option<(String, u16)> {
+fn parse_video_peer(transport: &str) -> Option<(String, u16)> {
     let mut ip = None;
     let mut port = None;
     for part in transport.split([';', ',']) {
@@ -1896,9 +1679,7 @@ fn parse_video_peer(transport: &str, fallback_ip: Option<IpAddr>) -> Option<(Str
         };
         if name.eq_ignore_ascii_case("source") {
             ip = Some(value.trim().to_owned());
-        } else if name.eq_ignore_ascii_case("X-GS-ServerPort")
-            || name.eq_ignore_ascii_case("server_port")
-        {
+        } else if name.eq_ignore_ascii_case("X-GS-ServerPort") {
             port = value
                 .trim()
                 .split('-')
@@ -1908,7 +1689,53 @@ fn parse_video_peer(transport: &str, fallback_ip: Option<IpAddr>) -> Option<(Str
                 .filter(|port| *port != 0);
         }
     }
-    Some((ip.or_else(|| fallback_ip.map(|ip| ip.to_string()))?, port?))
+    Some((ip?, port?))
+}
+
+fn increment_hex(value: &str) -> Option<String> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut bytes = value.as_bytes().to_vec();
+    let mut carry = true;
+    for byte in bytes.iter_mut().rev() {
+        if !carry {
+            break;
+        }
+        let digit = (*byte as char).to_digit(16)?;
+        if digit == 15 {
+            *byte = b'0';
+        } else {
+            *byte = char::from_digit(digit + 1, 16)?.to_ascii_lowercase() as u8;
+            carry = false;
+        }
+    }
+    if carry {
+        bytes.insert(0, b'1');
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn resolve_remote_ufrag(
+    ping_payload: Option<&str>,
+    described_ufrag: Option<&str>,
+    ping_version: u8,
+    server_bundle_port: Option<u16>,
+) -> Option<String> {
+    if let (Some(ufrag), Some(port)) = (described_ufrag, server_bundle_port) {
+        return Some(format!("{ufrag}{port}"));
+    }
+    // Compatibility for seats missing one of the DESCRIBE fields. The explicit
+    // decimal port above must win, including non-adjacent ports and carry.
+    if let Some(payload) = ping_payload {
+        if let Some(incremented) = increment_hex(payload) {
+            return Some(incremented);
+        }
+        if payload.eq_ignore_ascii_case("PING") || ping_version == 6 {
+            return Some(payload.to_owned());
+        }
+    }
+    described_ufrag.map(ToOwned::to_owned)
 }
 
 fn random_runtime_key() -> Result<(String, u32), NvstRtspError> {
@@ -1932,6 +1759,42 @@ fn random_runtime_key() -> Result<(String, u32), NvstRtspError> {
         key.iter().map(|byte| format!("{byte:02X}")).collect(),
         u32::from_be_bytes(id),
     ))
+}
+
+fn tcp_stream(socket: &WebSocket<MaybeTlsStream<TcpStream>>) -> Option<&TcpStream> {
+    match socket.get_ref() {
+        MaybeTlsStream::Plain(stream) => Some(stream),
+        MaybeTlsStream::Rustls(stream) => Some(stream.get_ref()),
+        _ => None,
+    }
+}
+
+/// The round trip the kernel measures for `stream`, while nothing is unacknowledged.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn tcp_round_trip(stream: &TcpStream) -> Option<Duration> {
+    use std::os::fd::AsRawFd;
+    // libc has no `tcp_info` for Android. These are its kernel ABI offsets, in 32-bit words.
+    const UNACKED: usize = 6;
+    const RTT_US: usize = 17;
+    let mut info = [0_u32; RTT_US + 1];
+    let mut length = size_of_val(&info) as libc::socklen_t;
+    // SAFETY: the kernel writes at most `length` bytes into `info`, which outlives the call.
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            info.as_mut_ptr().cast(),
+            &mut length,
+        )
+    };
+    (result == 0 && length as usize == size_of_val(&info) && info[UNACKED] == 0 && info[RTT_US] > 0)
+        .then(|| Duration::from_micros(u64::from(info[RTT_US])))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn tcp_round_trip(_: &TcpStream) -> Option<Duration> {
+    None
 }
 
 fn set_io_timeout(socket: &mut WebSocket<MaybeTlsStream<TcpStream>>, timeout: Duration) {
@@ -2057,6 +1920,16 @@ mod tests {
     }
 
     #[test]
+    fn bundle_identity_uses_described_decimal_port_not_hex_video_increment() {
+        for port in [47999, 48000, 50000] {
+            assert_eq!(
+                resolve_remote_ufrag(Some("abcd47998"), Some("server+/"), 6, Some(port)),
+                Some(format!("server+/{port}"))
+            );
+        }
+    }
+
+    #[test]
     fn each_negotiation_generates_a_fresh_key_and_nonzero_id() {
         let first = random_runtime_key().unwrap();
         let second = random_runtime_key().unwrap();
@@ -2124,6 +1997,40 @@ mod tests {
         assert_eq!(bundle_endpoint(&value).unwrap().port, 17181);
         value.session.media_connection_info = None;
         assert!(bundle_endpoint(&value).is_none());
+    }
+
+    #[test]
+    fn separate_endpoints_take_the_bundle_from_the_offered_port_usage() {
+        // The connection list of a YES seat.
+        let mut context = context();
+        context.session.connection_info = Some(
+            serde_json::from_value(json!([
+                {"ip":"203.0.113.2","port":322,"usage":14,"protocol":1},
+                {"ip":"203.0.113.2","port":13897,"usage":2,"protocol":2},
+                {"ip":"203.0.113.2","port":11231,"usage":17,"protocol":2},
+                {"ip":"203.0.113.2","port":12924,"usage":3,"protocol":2},
+                {"ip":"203.0.113.2","port":13900,"usage":1,"protocol":1},
+                {"ip":"203.0.113.2","port":13944,"usage":1,"protocol":2},
+                {"ip":"203.0.113.2","port":16972,"usage":13,"protocol":2}
+            ]))
+            .unwrap(),
+        );
+        let ports = |usage: &str| {
+            let describe = if usage.is_empty() {
+                String::new()
+            } else {
+                format!("a=x-nv-general.clientBundlePortUsage:{usage}\r\n")
+            };
+            separate_endpoints(&context, &describe).map(|found| (found.video.1, found.bundle.1))
+        };
+        assert_eq!(ports(""), Some((13897, 13944)), "UDP control by default");
+        assert_eq!(ports("0"), Some((13897, 13944)));
+        assert_eq!(ports("2"), Some((13897, 12924)));
+        assert_eq!(ports("7"), Some((13897, 11231)));
+        assert_eq!(ports("1"), None, "one shared port is a unified socket");
+        assert_eq!(ports("99"), None);
+        context.session.connection_info = None;
+        assert!(separate_endpoints(&context, "").is_none());
     }
 
     #[test]
@@ -2266,6 +2173,9 @@ mod tests {
                 (1, 250, 250, 250, 250),
                 (3, 750, 750, 750, 750),
                 (75, 1000, 18750, 1000, 18750),
+                // Android TV report: fixed profile and Custom with a 60 Mbps floor.
+                (100, 5000, 100000, 5000, 100000),
+                (100, 60000, 100000, 60000, 100000),
                 // Clamp inconsistent JNI inputs before writing the server request.
                 (3, 9000, 12000, 3000, 3000),
                 (3, 750, 100, 750, 750),
@@ -2413,6 +2323,21 @@ mod tests {
         assert!(!trusted_nvst_host("[::1]"));
         assert!(!trusted_nvst_host("fd00::1"));
         assert!(!trusted_nvst_host("seat.local"));
+    }
+
+    #[test]
+    fn ping_identity_increment_preserves_width_and_carry() {
+        assert_eq!(increment_hex("00ff").as_deref(), Some("0100"));
+        assert_eq!(increment_hex("ffff").as_deref(), Some("10000"));
+        assert_eq!(increment_hex("PING"), None);
+        assert_eq!(
+            resolve_remote_ufrag(Some("00ff"), Some("described"), 6, None).as_deref(),
+            Some("0100")
+        );
+        assert_eq!(
+            resolve_remote_ufrag(None, Some("described"), 5, None).as_deref(),
+            Some("described")
+        );
     }
 }
 

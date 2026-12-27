@@ -250,14 +250,8 @@ fn run(
             .map_err(|e| e.to_string())?
             .ok_or("Missing NVST handoff")?;
     let feedback = config.feedback();
+    event(env, callback, "stage", &prepared.route_summary).map_err(|e| e.to_string())?;
     if alliance_partner {
-        event(
-            env,
-            callback,
-            "stage",
-            &format!("Alliance NVST setup forms {}", prepared.setup_trace),
-        )
-        .map_err(|e| e.to_string())?;
         event(
             env,
             callback,
@@ -266,19 +260,6 @@ fn run(
                 "Alliance NVST SETUP complete unifiedSocket={} pingVersion={}",
                 prepared.handoff["unifiedSocket"].as_bool().unwrap_or(false),
                 prepared.handoff["pingVersion"].as_u64().unwrap_or(0),
-            ),
-        )
-        .map_err(|e| e.to_string())?;
-        event(
-            env,
-            callback,
-            "stage",
-            &format!(
-                "Alliance NVST peers local={} bundle={} video={} source={}",
-                config.client_udp_port(),
-                config.bundle_peer(),
-                config.video_peer(),
-                prepared.handoff["bundleSource"].as_str().unwrap_or("unknown"),
             ),
         )
         .map_err(|e| e.to_string())?;
@@ -324,8 +305,7 @@ fn run(
         Some(rtc),
     )
     .map_err(|e| e.to_string())?;
-    let transport_control = transport.control();
-    *state.control.lock().unwrap() = Some(transport_control.clone());
+    *state.control.lock().unwrap() = Some(transport.control());
     let mut receivers = Receivers {
         bundle: Some(transport),
         video: None,
@@ -339,16 +319,13 @@ fn run(
     if state.stopped.load(Ordering::Acquire) {
         return Ok(());
     }
-    let _rtsp = prepared.finish().map_err(|e| e.message)?;
-    feedback.set_application_ready(true);
-    event(env, callback, "connected", "NVST encrypted UDP").map_err(|e| e.to_string())?;
     let mut pending_events = VecDeque::new();
     if alliance_partner {
         event(
             env,
             callback,
             "stage",
-            "Alliance NVST waiting for authenticated DTLS after PLAY",
+            "Alliance NVST waiting for authenticated DTLS before PLAY",
         )
         .map_err(|e| e.to_string())?;
         nvst_rtsp::alliance::wait_authenticated_transport(|| {
@@ -358,14 +335,9 @@ fn run(
             while let Ok(notification) = events.try_recv() {
                 match notification {
                     NvstReceiveEvent::TransportReady("dtls") => return Ok(true),
-                    // The receiver's idle clock starts at spawn, before PLAY;
-                    // a timeout queued during PLAY says nothing about DTLS.
-                    NvstReceiveEvent::RecoveryNeeded(nvst::NvstRecovery::Timeout { .. }) => {
-                        let _ = transport_control.recover();
-                    }
-                    NvstReceiveEvent::Diagnostic(detail) => {
-                        let _ = event(env, callback, "stage", &detail);
-                    }
+                    NvstReceiveEvent::RecoveryNeeded(nvst::NvstRecovery::Timeout { .. }) =>
+                        return Err(nvst_rtsp::NvstRtspError::new("nvst-transport-ready-timeout",
+                            "Alliance NVST authentication timed out before PLAY; cloud session retained")),
                     other => {
                         if pending_events.len() >= 128 {
                             return Err(nvst_rtsp::NvstRtspError::new("nvst-startup-event-overflow",
@@ -378,6 +350,11 @@ fn run(
             Ok(false)
         }, Duration::from_secs(8)).map_err(|e| format!("{}: {}", e.code, e.message))?;
     }
+    let control_ping = prepared.control_ping();
+    let route_summary = prepared.route_summary.clone();
+    let _rtsp = prepared.finish().map_err(|e| e.message)?;
+    feedback.set_application_ready(true);
+    event(env, callback, "connected", "NVST encrypted UDP").map_err(|e| e.to_string())?;
     let mut last_stats = Instant::now();
     let mut round_trip_ms = None;
     let mut duplicate_stun_responses = 0;
@@ -385,9 +362,6 @@ fn run(
         audio_worker.check()?;
         for notification in pending_events.drain(..).chain(events.try_iter()).take(128) {
             match notification {
-                NvstReceiveEvent::Diagnostic(detail) => {
-                    event(env, callback, "stage", &detail).map_err(|e| e.to_string())?;
-                }
                 NvstReceiveEvent::RoundTripTime {
                     rtt,
                     duplicate_responses,
@@ -444,9 +418,20 @@ fn run(
                 .network_metrics()
                 .map(|(jitter, loss)| format!("{jitter},{loss}"))
                 .unwrap_or_else(|| ",".into());
+            let ping_ms = round_trip_ms.or_else(|| control_ping.ping_ms(Instant::now()));
+            let ping_source = match (round_trip_ms, ping_ms) {
+                (Some(_), _) => "ice",
+                (None, Some(_)) => "control",
+                (None, None) => "none",
+            };
+            let (nacks_sent, nacks_recovered) = feedback.nack_counts();
+            let transport = format!(
+                "{route_summary} pingSource={ping_source} nackSent={nacks_sent} nackRecovered={nacks_recovered}"
+            );
+            event(env, callback, "transport", &transport).map_err(|e| e.to_string())?;
             let detail = format!(
                 "{metrics},{},{duplicate_stun_responses}",
-                round_trip_ms.map(|rtt| rtt.to_string()).unwrap_or_default()
+                ping_ms.map(|rtt| rtt.to_string()).unwrap_or_default()
             );
             event(env, callback, "network", &detail).map_err(|e| e.to_string())?;
             last_stats = Instant::now();

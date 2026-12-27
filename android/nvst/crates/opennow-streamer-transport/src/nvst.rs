@@ -128,11 +128,8 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const MIN_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_PING_BYTES: usize = 512;
-// GFN's own SDP advertises general.pingIntervalBeforeConnectionMs and
-// general.pingIntervalAfterConnectionMs as 500. The old 20 ms burst flooded the
-// alliance NATT peer and did not match any official client cadence.
-const PING_INTERVAL_BEFORE_CONNECTION: Duration = Duration::from_millis(500);
-const PING_INTERVAL_AFTER_CONNECTION: Duration = Duration::from_millis(500);
+const PING_INTERVAL_BEFORE_CONNECTION: Duration = Duration::from_millis(20);
+const PING_INTERVAL_AFTER_CONNECTION: Duration = Duration::from_millis(100);
 const CURSOR_CAPTURE_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_CURSOR_CAPTURE_ATTEMPTS: u8 = 8;
 const UDP_RECEIVE_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -360,6 +357,8 @@ pub struct NvstFeedbackState {
     keyframe_needed: AtomicBool,
     /// Missing packets awaiting RFC 4585 generic NACK, each with an independent budget.
     pending_nacks: Mutex<NackQueue>,
+    nacks_sent: AtomicU64,
+    nacks_recovered: AtomicU64,
     completed_frames: AtomicU32,
     completed_frame_bytes: AtomicU64,
     last_completed_rtp_timestamp: AtomicU32,
@@ -380,6 +379,8 @@ impl Default for NvstFeedbackState {
             reception_timing: Mutex::new(ReceptionTiming::default()),
             keyframe_needed: AtomicBool::new(false),
             pending_nacks: Mutex::new(NackQueue::default()),
+            nacks_sent: AtomicU64::new(0),
+            nacks_recovered: AtomicU64::new(0),
             completed_frames: AtomicU32::new(0),
             completed_frame_bytes: AtomicU64::new(0),
             last_completed_rtp_timestamp: AtomicU32::new(0),
@@ -582,6 +583,14 @@ impl NvstFeedbackState {
         Some((f64::from(report.jitter) / 90.0, loss.clamp(0.0, 100.0)))
     }
 
+    /// Packets requested again, and those of them that then arrived.
+    pub fn nack_counts(&self) -> (u64, u64) {
+        (
+            self.nacks_sent.load(Ordering::Relaxed),
+            self.nacks_recovered.load(Ordering::Relaxed),
+        )
+    }
+
     // QoS has independent interval accounting: sending RTCP or reading the UI
     // must not consume the 50 ms loss window. Commit the snapshot only on send.
     fn qos_packet_snapshot(&self) -> (u32, u32) {
@@ -724,6 +733,9 @@ pub struct NvstVideoConfig {
     /// ICE/DTLS bundle socket only carries control/audio keepalive traffic.
     mjolnir_udp_port: Option<u16>,
     unified_socket: bool,
+    /// False when the seat expects DTLS as the first datagram on the bundle port and
+    /// never answers STUN there. The bundle then sends no ICE checks and no NATT pings.
+    bundle_ice: bool,
     codec: NvstVideoCodec,
     audio_track: Option<NvstAudioTrack>,
     expected_payload_type: Option<u8>,
@@ -755,6 +767,7 @@ impl fmt::Debug for NvstVideoConfig {
             .field("rtcp_on_sctp", &self.rtcp_on_sctp)
             .field("mjolnir_udp_port", &self.mjolnir_udp_port)
             .field("unified_socket", &self.unified_socket)
+            .field("bundle_ice", &self.bundle_ice)
             .field("codec", &self.codec)
             .field("audio_track", &self.audio_track)
             .field("expected_payload_type", &self.expected_payload_type)
@@ -1071,6 +1084,7 @@ impl NvstVideoConfig {
             rtcp_on_sctp,
             mjolnir_udp_port,
             unified_socket,
+            bundle_ice: optional_bool(object, "bundleIce")?.unwrap_or(true),
             codec,
             audio_track,
             expected_payload_type,
@@ -1488,7 +1502,6 @@ pub enum NvstReceiveEvent {
     Dropped(NvstDropReason),
     RecoveryNeeded(NvstRecovery),
     Lifecycle(NvstReceiverState),
-    Diagnostic(String),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3327,8 +3340,6 @@ pub struct NvstVideoReceiver {
     packet_gap_recoveries: u64,
     timeout_origin: Instant,
     last_authenticated_packet: Option<Instant>,
-    /// Any datagram from the media peer, encrypted or not.
-    last_peer_datagram: Instant,
 }
 
 impl NvstVideoReceiver {
@@ -3362,7 +3373,6 @@ impl NvstVideoReceiver {
             packet_gap_recoveries: 0,
             timeout_origin: Instant::now(),
             last_authenticated_packet: None,
-            last_peer_datagram: Instant::now(),
         }
     }
 
@@ -3386,7 +3396,6 @@ impl NvstVideoReceiver {
         self.reset_media_state();
         self.last_authenticated_packet = None;
         self.timeout_origin = Instant::now();
-        self.last_peer_datagram = self.timeout_origin;
         self.state = NvstReceiverState::Running;
         Some(NvstReceiveEvent::Lifecycle(self.state))
     }
@@ -3398,7 +3407,6 @@ impl NvstVideoReceiver {
         self.reset_media_state();
         self.last_authenticated_packet = None;
         self.timeout_origin = Instant::now();
-        self.last_peer_datagram = self.timeout_origin;
         self.state = NvstReceiverState::Running;
         Some(NvstReceiveEvent::Lifecycle(self.state))
     }
@@ -3421,12 +3429,11 @@ impl NvstVideoReceiver {
         let last_packet = self
             .last_authenticated_packet
             .unwrap_or(self.timeout_origin);
-        let idle_for = now.saturating_duration_since(last_packet.max(self.last_peer_datagram));
+        let idle_for = now.saturating_duration_since(last_packet);
         if idle_for < self.config.timeout {
             return None;
         }
         self.reset_media_state();
-        self.last_peer_datagram = now;
         self.state = NvstReceiverState::RecoveryRequired;
         Some(NvstReceiveEvent::RecoveryNeeded(NvstRecovery::Timeout {
             idle_for,
@@ -3447,9 +3454,6 @@ impl NvstVideoReceiver {
                 },
             )];
         }
-        // A live peer keeps the flow alive even while it cannot be decrypted
-        // yet (late key, FEC-only tail). Only silence is a real idle timeout.
-        self.last_peer_datagram = now;
         match self.state {
             NvstReceiverState::Paused => {
                 return vec![NvstReceiveEvent::Dropped(NvstDropReason::Paused)];
@@ -3508,6 +3512,10 @@ impl NvstVideoReceiver {
         );
         if self.config.feedback.resolve_nack(packet.index) {
             self.recovered_retransmissions += 1;
+            self.config
+                .feedback
+                .nacks_recovered
+                .fetch_add(1, Ordering::Relaxed);
         }
 
         let result = if let Some(layout) = FecPacketLayout::from_packet(&packet) {
@@ -3654,7 +3662,7 @@ impl NvstVideoReceiver {
     /// depend on when buffered log lines happen to flush.
     pub fn stats_line(&self, origin: Instant) -> String {
         format!(
-            "elapsed={:.1}s auth={} fec={} fecRecovered={} frames={} replay={} stale={} nackRecovered={} gaps={} ssrc={:?}",
+            "elapsed={:.1}s auth={} fec={} fecRecovered={} frames={} replay={} stale={} nackSent={} nackRecovered={} gaps={} ssrc={:?}",
             origin.elapsed().as_secs_f64(),
             self.authenticated_packets,
             self.fec_packets,
@@ -3662,6 +3670,7 @@ impl NvstVideoReceiver {
             self.frames_emitted,
             self.replay_rejections,
             self.stale_packets,
+            self.config.feedback.nacks_sent.load(Ordering::Relaxed),
             self.recovered_retransmissions,
             self.packet_gap_recoveries,
             self.bound_ssrc,
@@ -3767,6 +3776,28 @@ fn build_stun_binding_request(
         STUN_BINDING_REQUEST,
         transaction_id,
         credentials.remote_password.as_bytes(),
+        &[(STUN_ATTR_USERNAME, username.into_bytes())],
+    )
+}
+
+/// Official `NattHolePunch::SendPing` (pingVersion=6) encodes
+/// `SetStunCredentials(local, pingPayload, …, describePassword)` as
+/// USERNAME `pingPayload:localUfrag` and HMAC-SHA1 with the DESCRIBE password.
+/// WebRtcTransport ICE uses the V2 ufrag via [`build_stun_binding_request`].
+fn build_natt_hole_punch_request(
+    local_username_fragment: &str,
+    ping_payload: &[u8],
+    remote_password: &str,
+    transaction_id: &[u8; 12],
+) -> Vec<u8> {
+    let username = format!(
+        "{}:{local_username_fragment}",
+        String::from_utf8_lossy(ping_payload)
+    );
+    build_authenticated_stun_packet(
+        STUN_BINDING_REQUEST,
+        transaction_id,
+        remote_password.as_bytes(),
         &[(STUN_ATTR_USERNAME, username.into_bytes())],
     )
 }
@@ -4209,87 +4240,13 @@ impl ReservedNvstBundle {
         }
         Ok(address.to_string())
     }
+
     pub fn identity(&mut self) -> NvstBundleIdentity {
         nvst_local_bundle_identity(&mut self.rtc)
     }
 
     pub fn send_to(&self, payload: &[u8], host: &str, port: u16) -> std::io::Result<usize> {
         self.socket.send_to(payload, (host, port))
-    }
-
-    pub fn discover_mapped_addr(
-        &self,
-        server: SocketAddr,
-        timeout: Duration,
-    ) -> std::io::Result<SocketAddr> {
-        let bind = SocketAddr::new(
-            if server.is_ipv4() {
-                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-            } else {
-                IpAddr::V6(Ipv6Addr::UNSPECIFIED)
-            },
-            0,
-        );
-        let probe = UdpSocket::bind(bind)?;
-        probe.connect(server)?;
-        probe.set_read_timeout(Some(timeout))?;
-
-        let mut transaction_id = [0_u8; 12];
-        getrandom::fill(&mut transaction_id)
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
-        let mut request = [0_u8; STUN_HEADER_LEN];
-        request[..2].copy_from_slice(&STUN_BINDING_REQUEST.to_be_bytes());
-        request[4..8].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
-        request[8..].copy_from_slice(&transaction_id);
-        probe.send(&request)?;
-
-        let mut packet = [0_u8; 2048];
-        let length = probe.recv(&mut packet)?;
-        let packet = &packet[..length];
-        if packet.len() < STUN_HEADER_LEN
-            || u16::from_be_bytes([packet[0], packet[1]]) != STUN_BINDING_SUCCESS_RESPONSE
-            || u32::from_be_bytes(packet[4..8].try_into().unwrap()) != STUN_MAGIC_COOKIE
-            || packet[8..20] != transaction_id
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "invalid STUN binding response",
-            ));
-        }
-        let (_, value) = find_stun_attribute(packet, STUN_ATTR_XOR_MAPPED_ADDRESS).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "missing XOR-MAPPED-ADDRESS")
-        })?;
-        let family = *value.get(1).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid XOR-MAPPED-ADDRESS")
-        })?;
-        let port = u16::from_be_bytes(value.get(2..4).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid XOR-MAPPED-ADDRESS")
-        })?.try_into().unwrap()) ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
-        let ip = match family {
-            1 if value.len() == 8 => {
-                let cookie = STUN_MAGIC_COOKIE.to_be_bytes();
-                IpAddr::V4(Ipv4Addr::from([
-                    value[4] ^ cookie[0], value[5] ^ cookie[1], value[6] ^ cookie[2], value[7] ^ cookie[3],
-                ]))
-            }
-            2 if value.len() == 20 => {
-                let mut mask = [0_u8; 16];
-                mask[..4].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
-                mask[4..].copy_from_slice(&transaction_id);
-                let mut octets = [0_u8; 16];
-                for (index, byte) in octets.iter_mut().enumerate() {
-                    *byte = value[4 + index] ^ mask[index];
-                }
-                IpAddr::V6(Ipv6Addr::from(octets))
-            }
-            _ => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "invalid XOR-MAPPED-ADDRESS family or length",
-                ));
-            }
-        };
-        Ok(SocketAddr::new(ip, port))
     }
 
     pub fn try_clone_socket(&self) -> std::io::Result<UdpSocket> {
@@ -4689,7 +4646,7 @@ pub fn spawn_nvst_udp_receiver_with_socket(
 pub fn spawn_nvst_mjolnir_receiver(
     socket: UdpSocket,
     config: NvstVideoConfig,
-    media_consumer: impl Into<super::NvstMediaConsumers>,
+    media_consumer: MediaConsumer,
     event_sender: Sender<NvstReceiveEvent>,
 ) -> Result<NvstUdpReceiverSession, NvstUdpReceiverError> {
     opennow_streamer_protocol::log::diagnostic(
@@ -4832,37 +4789,6 @@ fn looks_like_stun(datagram: &[u8]) -> bool {
     datagram.len() >= STUN_HEADER_LEN && datagram[4..8] == STUN_MAGIC_COOKIE.to_be_bytes()
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum UdpDatagramKind {
-    StunRequest,
-    StunSuccess,
-    StunOther,
-    Dtls,
-    Rtcp,
-    Rtp,
-    Other,
-}
-
-fn classify_udp_datagram(datagram: &[u8]) -> UdpDatagramKind {
-    if looks_like_stun(datagram) {
-        return match datagram.get(..2) {
-            Some([0, 1]) => UdpDatagramKind::StunRequest,
-            Some([1, 1]) => UdpDatagramKind::StunSuccess,
-            _ => UdpDatagramKind::StunOther,
-        };
-    }
-    if looks_like_dtls(datagram) {
-        UdpDatagramKind::Dtls
-    } else if looks_like_rtcp(datagram) {
-        UdpDatagramKind::Rtcp
-    } else if looks_like_rtp(datagram) {
-        UdpDatagramKind::Rtp
-    } else {
-        UdpDatagramKind::Other
-    }
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
 fn synthesize_ice_binding_success(
     transaction_id: &[u8; 12],
     mapped: SocketAddr,
@@ -4877,6 +4803,31 @@ fn synthesize_ice_binding_success(
             xor_mapped_address(mapped, transaction_id),
         )],
     )
+}
+
+/// str0m starts DTLS only once ICE has a pair, but some alliance seats never answer STUN
+/// on the bundle port. Answering its checks here lets DTLS be all that reaches such a seat.
+fn answer_ice_locally(
+    rtc: &mut Rtc,
+    request: &[u8],
+    local: SocketAddr,
+    peer: SocketAddr,
+    remote_password: &str,
+) -> Result<(), str0m::RtcError> {
+    if request[..2] != STUN_BINDING_REQUEST.to_be_bytes() {
+        return Ok(());
+    }
+    let transaction = request[8..20].try_into().expect("STUN header checked");
+    let answer = synthesize_ice_binding_success(transaction, local, remote_password);
+    rtc.handle_input(Input::Receive(
+        Instant::now(),
+        Receive {
+            proto: RtcProtocol::Udp,
+            source: peer,
+            destination: local,
+            contents: answer[..].try_into().expect("own STUN answer is valid"),
+        },
+    ))
 }
 
 fn looks_like_dtls(datagram: &[u8]) -> bool {
@@ -5011,7 +4962,13 @@ fn run_nvst_webrtc_bundle(
     } = outputs;
     let bundle_peer = config.bundle_peer();
     let local_port = socket.local_addr().map_or(0, |addr| addr.port());
-    let stun_credentials = config.stun_credentials.clone();
+    let bundle_ice = config.bundle_ice;
+    let remote_ice_password = config
+        .stun_credentials
+        .as_ref()
+        .map(|credentials| credentials.remote_password.clone())
+        .unwrap_or_default();
+    let stun_credentials = config.stun_credentials.clone().filter(|_| bundle_ice);
     let ping_payload = stun_credentials
         .as_ref()
         .map(|credentials| credentials.remote_username_fragment.as_bytes())
@@ -5040,14 +4997,6 @@ fn run_nvst_webrtc_bundle(
     let mut video_delivery_gap = false;
     let mut datagram = vec![0_u8; 65_536];
     let mut inbound_datagrams = 0_u64;
-    let mut wrong_source_datagrams = 0_u64;
-    let mut inbound_stun_request = 0_u64;
-    let mut inbound_stun_success = 0_u64;
-    let mut inbound_stun_other = 0_u64;
-    let mut inbound_dtls = 0_u64;
-    let mut inbound_rtcp = 0_u64;
-    let mut inbound_rtp = 0_u64;
-    let mut inbound_other = 0_u64;
     let mut outbound_datagrams = 0_u64;
     let mut hole_punch_pings = 0_u64;
     let mut last_hole_punch = Instant::now() - PING_INTERVAL_BEFORE_CONNECTION;
@@ -5331,12 +5280,29 @@ fn run_nvst_webrtc_bundle(
         if now.duration_since(last_hole_punch) >= ping_interval
             && let Some(credentials) = stun_credentials.as_ref()
         {
-            // The bundle port carries DTLS only. A live reference capture shows
-            // the first bundle datagram is a bare ClientHello on :12114 with no
-            // STUN at all; keepalive STUN belongs to the video/NATT socket.
+            let mut ice_bytes = 0_usize;
+            if !dtls_ready {
+                for _ in 0..3 {
+                    let mut ice_tid = [0_u8; 12];
+                    if getrandom::fill(&mut ice_tid).is_ok() {
+                        let ice = build_stun_binding_request(credentials, &ice_tid);
+                        ice_bytes = ice.len();
+                        if let Err(error) = socket.send_to(&ice, bundle_peer) {
+                            eprintln!("NVST ICE send failed: {error}");
+                            forward_optional(&event_sender, receiver.stop());
+                            return;
+                        }
+                    }
+                }
+            }
             let mut natt_tid = [0_u8; 12];
             let natt = if getrandom::fill(&mut natt_tid).is_ok() {
-                let natt = build_stun_binding_request(credentials, &natt_tid);
+                let natt = build_natt_hole_punch_request(
+                    &credentials.local_username_fragment,
+                    ping_payload,
+                    &credentials.remote_password,
+                    &natt_tid,
+                );
                 if let Err(error) = socket.send_to(&natt, bundle_peer) {
                     eprintln!("NVST NATT send failed: {error}");
                     forward_optional(&event_sender, receiver.stop());
@@ -5349,16 +5315,12 @@ fn run_nvst_webrtc_bundle(
             hole_punch_pings += 1;
             if hole_punch_pings == 1 || hole_punch_pings % 50 == 0 {
                 eprintln!(
-                    "NVST hole-punch ping={hole_punch_pings} dest={bundle_peer} nattBytes={} dtlsReady={dtls_ready} credentials=redacted",
+                    "NVST hole-punch ping={hole_punch_pings} dest={bundle_peer} iceBurst={} iceBytes={ice_bytes} nattBytes={} credentials=redacted",
+                    if dtls_ready { 0 } else { 3 },
                     natt.as_ref().map_or(0, Vec::len),
                 );
             }
             last_hole_punch = now;
-            if hole_punch_pings == 1 {
-                let _ = event_sender.send(NvstReceiveEvent::Diagnostic(format!(
-                    "Alliance NVST outbound first dest={bundle_peer} (DTLS bundle socket only)"
-                )));
-            }
         }
 
         if application_ready
@@ -5408,7 +5370,7 @@ fn run_nvst_webrtc_bundle(
                 "INFO",
                 "nvst-bundle",
                 &format!(
-                    "{} local_port={local_port} peer_port={} inbound={inbound_datagrams} wrong_source={wrong_source_datagrams} stun_req={inbound_stun_request} stun_ok={inbound_stun_success} stun_other={inbound_stun_other} dtls={inbound_dtls} rtcp={inbound_rtcp} rtp={inbound_rtp} other={inbound_other} outbound={outbound_datagrams} pings={hole_punch_pings} dtls_ready={dtls_ready} sctp_started={sctp_started} frame_ack={frame_acks_sent} pacing={frame_pacing_reports_sent} qos={qos_reports_sent}",
+                    "{} local_port={local_port} peer_port={} ice={bundle_ice} inbound={inbound_datagrams} outbound={outbound_datagrams} pings={hole_punch_pings} dtls_ready={dtls_ready} sctp_started={sctp_started} frame_ack={frame_acks_sent} pacing={frame_pacing_reports_sent} qos={qos_reports_sent}",
                     receiver.stats_line(control_stats_origin),
                     bundle_peer.port()
                 ),
@@ -5490,6 +5452,9 @@ fn run_nvst_webrtc_bundle(
                         feedback.mark_nack_send_failed(first, last);
                         break;
                     }
+                    feedback
+                        .nacks_sent
+                        .fetch_add(last - first + 1, Ordering::Relaxed);
                 }
             }
             last_recovery_send = now;
@@ -5534,6 +5499,21 @@ fn run_nvst_webrtc_bundle(
         let timeout = loop {
             match rtc.poll_output() {
                 Ok(Output::Timeout(timeout)) => break timeout,
+                Ok(Output::Transmit(transmit))
+                    if !bundle_ice && looks_like_stun(&transmit.contents) =>
+                {
+                    if let Err(error) = answer_ice_locally(
+                        &mut rtc,
+                        &transmit.contents,
+                        receive_destination,
+                        receive_source,
+                        &remote_ice_password,
+                    ) {
+                        eprintln!("NVST local ICE answer failed: {error}");
+                        forward_optional(&event_sender, receiver.stop());
+                        return;
+                    }
+                }
                 Ok(Output::Transmit(transmit)) => {
                     outbound_datagrams += 1;
                     let kind = if looks_like_stun(&transmit.contents) {
@@ -5566,6 +5546,8 @@ fn run_nvst_webrtc_bundle(
                     Event::PeerStats(stats) => {
                         let rtt = stats
                             .selected_candidate_pair
+                            // Without ICE the pair only measures our own local answer.
+                            .filter(|_| bundle_ice)
                             .and_then(|pair| pair.current_round_trip_time);
                         let _ = event_sender.send(NvstReceiveEvent::RoundTripTime {
                             rtt,
@@ -5899,9 +5881,6 @@ fn run_nvst_webrtc_bundle(
                             length,
                             transport_origin,
                         );
-                        let _ = event_sender.send(NvstReceiveEvent::Diagnostic(format!(
-                            "Alliance NVST inbound first source={source} bytes={length}"
-                        )));
                     }
                     if inbound_datagrams == 1
                         || (verbose_diagnostics_enabled() && inbound_datagrams % 50 == 0)
@@ -5911,17 +5890,7 @@ fn run_nvst_webrtc_bundle(
                         );
                     }
                     if source != bundle_peer {
-                        wrong_source_datagrams = wrong_source_datagrams.saturating_add(1);
                         continue;
-                    }
-                    match classify_udp_datagram(&datagram[..length]) {
-                        UdpDatagramKind::StunRequest => inbound_stun_request += 1,
-                        UdpDatagramKind::StunSuccess => inbound_stun_success += 1,
-                        UdpDatagramKind::StunOther => inbound_stun_other += 1,
-                        UdpDatagramKind::Dtls => inbound_dtls += 1,
-                        UdpDatagramKind::Rtcp => inbound_rtcp += 1,
-                        UdpDatagramKind::Rtp => inbound_rtp += 1,
-                        UdpDatagramKind::Other => inbound_other += 1,
                     }
                     if datagram[..length] == *b"PING" {
                         if let Err(error) = socket.send_to(b"PONG", source) {
@@ -6116,7 +6085,12 @@ fn run_nvst_udp_receiver(
                     forward_optional(&event_sender, receiver.stop());
                     return;
                 }
-                let ping = build_stun_binding_request(credentials, &transaction_id);
+                let ping = build_natt_hole_punch_request(
+                    &credentials.local_username_fragment,
+                    &receiver.config.ping_payload,
+                    &credentials.remote_password,
+                    &transaction_id,
+                );
                 if let Err(error) = socket.send_to(&ping, receiver.config.video_peer) {
                     log_udp_error("video-natt-send", local_port, &error);
                     eprintln!("NVST NATT send failed: {error}");
@@ -6316,21 +6290,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-
-    #[test]
-    fn bundle_udp_diagnostics_classify_stun_dtls_rtcp_rtp_and_other() {
-        let mut stun_request = vec![0; STUN_HEADER_LEN];
-        stun_request[..2].copy_from_slice(&STUN_BINDING_REQUEST.to_be_bytes());
-        stun_request[4..8].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
-        assert_eq!(classify_udp_datagram(&stun_request), UdpDatagramKind::StunRequest);
-        stun_request[..2].copy_from_slice(&STUN_BINDING_SUCCESS_RESPONSE.to_be_bytes());
-        assert_eq!(classify_udp_datagram(&stun_request), UdpDatagramKind::StunSuccess);
-
-        assert_eq!(classify_udp_datagram(&[22, 0xfe, 0xfd]), UdpDatagramKind::Dtls);
-        assert_eq!(classify_udp_datagram(&[0x80, 200, 0, 0]), UdpDatagramKind::Rtcp);
-        assert_eq!(classify_udp_datagram(&[0x80; RTP_FIXED_HEADER_LEN]), UdpDatagramKind::Rtp);
-        assert_eq!(classify_udp_datagram(b"PING"), UdpDatagramKind::Other);
-    }
     #[test]
     fn queued_input_is_nonblocking_ordered_and_bounded() {
         let (commands, receiver) = mpsc::channel();
@@ -6661,6 +6620,114 @@ mod tests {
     fn unified_socket_bundle_demuxes_raw_mjolnir_video() {
         assert_eq!(unified_bundle_frame(true), Some(42));
         assert_eq!(unified_bundle_frame(false), None);
+    }
+
+    #[test]
+    fn bundle_without_ice_starts_with_dtls_and_never_sends_stun() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client_address = client.local_addr().unwrap();
+        let mut client_rtc = create_nvst_bundle_rtc(&client).unwrap();
+        let client_identity = nvst_local_bundle_identity(&mut client_rtc);
+        let mut remote = create_nvst_bundle_rtc(&server).unwrap();
+        let credentials = stun_credentials();
+        let mut config = config();
+        config.client_udp_port = client_address.port();
+        config.video_peer = server.local_addr().unwrap();
+        config.bundle_ice = false;
+        config.remote_dtls_fingerprint =
+            Some(nvst_local_bundle_identity(&mut remote).dtls_fingerprint);
+        config.stun_credentials = Some(credentials.clone());
+        let (local, peer) = (config.video_peer, client_address);
+        remote.add_local_candidate(Candidate::host(local, "udp").unwrap());
+        remote.add_remote_candidate(Candidate::host(peer, "udp").unwrap());
+        {
+            let mut api = remote.direct_api();
+            api.set_ice_controlling(true);
+            api.set_local_ice_credentials(IceCreds {
+                ufrag: credentials.remote_username_fragment.clone(),
+                pass: credentials.remote_password.clone(),
+            });
+            api.set_remote_ice_credentials(IceCreds {
+                ufrag: credentials.local_username_fragment.clone(),
+                pass: credentials.local_password.clone(),
+            });
+            api.set_remote_fingerprint(
+                parse_nvst_fingerprint(&client_identity.dtls_fingerprint).unwrap(),
+            );
+            api.start_dtls(false).unwrap();
+        }
+        let (media_consumer, _media_receiver) = mpsc::sync_channel(1);
+        let (event_sender, event_receiver) = mpsc::channel();
+        let session = spawn_nvst_udp_receiver_with_socket(
+            config,
+            media_consumer,
+            event_sender,
+            Some(client),
+            Some(client_rtc),
+        )
+        .unwrap();
+
+        let mut packet = [0_u8; 65_536];
+        let mut first = None;
+        let mut authenticated_at = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // Keep listening after DTLS, when str0m still wants periodic ICE checks.
+        while Instant::now() < deadline
+            && authenticated_at.is_none_or(|at: Instant| at.elapsed() < Duration::from_secs(2))
+        {
+            if let Ok((length, source)) = server.recv_from(&mut packet) {
+                let datagram = &packet[..length];
+                assert!(!looks_like_stun(datagram), "STUN reached the seat");
+                first.get_or_insert(looks_like_dtls(datagram));
+                remote
+                    .handle_input(Input::Receive(
+                        Instant::now(),
+                        Receive {
+                            proto: RtcProtocol::Udp,
+                            source,
+                            destination: local,
+                            contents: datagram.try_into().unwrap(),
+                        },
+                    ))
+                    .unwrap();
+            }
+            remote.handle_input(Input::Timeout(Instant::now())).unwrap();
+            loop {
+                match remote.poll_output().unwrap() {
+                    Output::Timeout(_) => break,
+                    Output::Transmit(sent) if looks_like_stun(&sent.contents) => {
+                        answer_ice_locally(
+                            &mut remote,
+                            &sent.contents,
+                            local,
+                            peer,
+                            &credentials.local_password,
+                        )
+                        .unwrap();
+                    }
+                    Output::Transmit(sent) => {
+                        server.send_to(&sent.contents, peer).unwrap();
+                    }
+                    Output::Event(_) => {}
+                }
+            }
+            for event in event_receiver.try_iter() {
+                match event {
+                    NvstReceiveEvent::TransportReady("dtls") => {
+                        authenticated_at = Some(Instant::now());
+                    }
+                    NvstReceiveEvent::RoundTripTime { rtt, .. } => assert_eq!(rtt, None),
+                    _ => {}
+                }
+            }
+        }
+        session.stop();
+        assert_eq!(first, Some(true), "the first datagram must be DTLS");
+        assert!(authenticated_at.is_some(), "DTLS did not complete");
     }
 
     #[test]
@@ -7086,6 +7153,32 @@ mod tests {
         );
         assert!(Candidate::host(logical_ice_addr(local, 1), "udp").is_ok());
         assert!(Candidate::host(logical_ice_addr(remote, 2), "udp").is_ok());
+    }
+
+    #[test]
+    fn natt_hole_punch_uses_setup_ping_payload_not_v2_ufrag() {
+        let credentials = stun_credentials();
+        let packet = build_natt_hole_punch_request(
+            &credentials.local_username_fragment,
+            b"srv1",
+            &credentials.remote_password,
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+        );
+        let (_, username) = find_stun_attribute(&packet, STUN_ATTR_USERNAME).expect("USERNAME");
+        assert_eq!(username, b"srv1:loc1");
+        assert_ne!(
+            username,
+            format!(
+                "{}:{}",
+                credentials.remote_username_fragment, credentials.local_username_fragment
+            )
+            .as_bytes()
+        );
+        assert!(valid_stun_fingerprint(&packet));
+        assert!(valid_stun_message_integrity(
+            &packet,
+            credentials.remote_password.as_bytes()
+        ));
     }
 
     #[test]
@@ -9095,9 +9188,8 @@ mod tests {
     #[test]
     fn bundle_keepalives_do_not_claim_the_video_routing_identity() {
         let server = UdpSocket::bind("127.0.0.1:0").unwrap();
-        // Official ping cadence is 500 ms; allow a full interval before each probe.
         server
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let bundle = UdpSocket::bind("127.0.0.1:0").unwrap();
         let video = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -9112,7 +9204,7 @@ mod tests {
             Some(nvst_local_bundle_identity(&mut remote).dtls_fingerprint);
         config.stun_credentials = Some(stun_credentials());
         config.ping_payload = b"setup-ping".to_vec();
-        let video_packet = protect_for_test(
+        let packet = protect_for_test(
             &test_srtp(&config),
             build_plaintext_rtp(
                 1,
@@ -9137,10 +9229,8 @@ mod tests {
         let mut datagram = [0_u8; 2048];
         let mut bundle_keepalives = 0;
         let mut video_keepalives = 0;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        // One probe from each socket proves the routing identity; the media packet
-        // must arrive before the receiver's short test timeout.
-        while bundle_keepalives < 1 || video_keepalives < 1 {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while bundle_keepalives < 12 || video_keepalives < 3 {
             assert!(
                 Instant::now() < deadline,
                 "both socket roles must send probes"
@@ -9154,15 +9244,16 @@ mod tests {
             ));
             let (_, username) = find_stun_attribute(packet, STUN_ATTR_USERNAME).unwrap();
             if source == video_address {
-                assert_eq!(username, b"remote01:loc1");
+                assert_eq!(username, b"setup-ping:loc1");
                 video_keepalives += 1;
             } else {
                 assert_eq!(source, bundle_address);
+                assert_ne!(username, b"setup-ping:loc1", "bundle must not claim video");
                 assert_eq!(username, b"remote01:loc1");
                 bundle_keepalives += 1;
             }
         }
-        server.send_to(&video_packet, video_address).unwrap();
+        server.send_to(&packet, video_address).unwrap();
         let frame = media_receiver.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(frame.frame_index, Some(42));
         assert!(frame.keyframe);
@@ -9173,9 +9264,8 @@ mod tests {
     #[test]
     fn udp_receiver_repeats_the_negotiated_ping_before_media_arrives() {
         let server = UdpSocket::bind("127.0.0.1:0").expect("server socket");
-        // Official SDP advertises a 500 ms ping interval; allow more than one period.
         server
-            .set_read_timeout(Some(Duration::from_millis(1_500)))
+            .set_read_timeout(Some(Duration::from_millis(250)))
             .expect("server timeout");
         let client_reservation = UdpSocket::bind("127.0.0.1:0").expect("client reservation");
         let client_port = client_reservation
@@ -9211,9 +9301,8 @@ mod tests {
     #[test]
     fn mjolnir_receiver_sends_only_version_six_stun_with_the_setup_identity() {
         let server = UdpSocket::bind("127.0.0.1:0").expect("server socket");
-        // One official 500 ms ping interval plus scheduling headroom.
         server
-            .set_read_timeout(Some(Duration::from_millis(1_500)))
+            .set_read_timeout(Some(Duration::from_millis(250)))
             .expect("server timeout");
         let client = UdpSocket::bind("127.0.0.1:0").expect("client socket");
 
@@ -9233,14 +9322,14 @@ mod tests {
             .expect("SETUP identity probe");
         let (_, setup_username) =
             find_stun_attribute(&datagram[..setup_len], STUN_ATTR_USERNAME).expect("USERNAME");
-        assert_eq!(setup_username, b"remote01:loc1");
+        assert_eq!(setup_username, b"setup-ping:loc1");
 
         let (repeated_len, _) = server
             .recv_from(&mut datagram)
             .expect("repeated SETUP identity probe");
         let (_, repeated_username) =
             find_stun_attribute(&datagram[..repeated_len], STUN_ATTR_USERNAME).expect("USERNAME");
-        assert_eq!(repeated_username, b"remote01:loc1");
+        assert_eq!(repeated_username, b"setup-ping:loc1");
 
         session.stop();
     }
