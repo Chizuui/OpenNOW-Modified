@@ -23,6 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod catalog;
 mod catalog_actions;
+mod chizui;
 mod dlss_support;
 mod store_launch;
 use catalog::*;
@@ -33,6 +34,8 @@ mod account_mutation_tests;
 mod auth_restore_tests;
 #[cfg(test)]
 mod catalog_tests;
+#[cfg(test)]
+mod chizui_tests;
 #[cfg(test)]
 mod routing_tests;
 #[cfg(test)]
@@ -91,6 +94,7 @@ pub struct Endpoints {
     pub account_linking: String,
     pub subscription: String,
     pub dlss_games: String,
+    pub chizui: String,
     #[cfg(test)]
     server_info: Option<String>,
 }
@@ -112,6 +116,7 @@ impl Default for Endpoints {
             account_linking: "https://als.geforcenow.com/v1".into(),
             subscription: MES_URL.into(),
             dlss_games: dlss_support::LIST_URL.into(),
+            chizui: chizui::SERVER_URL.into(),
             #[cfg(test)]
             server_info: None,
         }
@@ -227,11 +232,24 @@ pub struct AuthUser {
     pub membership_tier: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AuthSession {
     pub provider: LoginProvider,
     pub tokens: AuthTokens,
     pub user: AuthUser,
+    /// Set when ChizuiLogin signed in: the credential that renews the session there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chizui_jwt_token: Option<String>,
+}
+
+impl std::fmt::Debug for AuthSession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AuthSession")
+            .field("provider", &self.provider)
+            .field("user", &self.user)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Serialize)]
@@ -283,6 +301,8 @@ enum PersistenceIntent {
 struct DeviceAttempt {
     provider: LoginProvider,
     device_code: String,
+    /// Where the browser reports back when ChizuiLogin signs in; NVIDIA is polled otherwise.
+    chizui_callback: Option<std::sync::Arc<std::net::TcpListener>>,
     expires_at: u64,
     deadline: Instant,
     interval_seconds: u64,
@@ -688,6 +708,9 @@ impl GfnService {
             state.attempts.clear();
             state.login_generation
         };
+        if params["providerIdpId"] == chizui::IDP_ID {
+            return self.start_chizui_login(generation);
+        }
         eprintln!("auth: starting device authorization");
         let discovery = self.providers()?;
         let providers = discovery["providers"]
@@ -769,19 +792,13 @@ impl GfnService {
             .filter(|value| *value > 0)
             .unwrap_or(5)
             .min(3600);
-        let attempt_id = random_attempt_id();
         eprintln!("auth: prepared device authorization challenge");
-        self.prune_attempts();
-        crate::requests::check()?;
-        let mut state = self.state.lock().expect("GFN state poisoned");
-        if state.login_generation != generation {
-            return Err(ServiceError::invalid("QR login was replaced or cancelled"));
-        }
-        state.attempts.insert(
-            attempt_id.clone(),
+        let attempt_id = self.install_attempt(
+            generation,
             DeviceAttempt {
                 provider,
-                device_code: device_code.clone(),
+                device_code,
+                chizui_callback: None,
                 expires_at,
                 deadline: Instant::now() + Duration::from_secs(lifetime),
                 interval_seconds,
@@ -789,7 +806,7 @@ impl GfnService {
                 in_flight: false,
                 pending_session: None,
             },
-        );
+        )?;
         Ok(json!({
             "attemptId": attempt_id,
             "userCode": user_code,
@@ -799,6 +816,40 @@ impl GfnService {
             "intervalSeconds": interval_seconds,
             "qrRows": qr_rows(&verification_uri_complete),
         }))
+    }
+
+    fn install_attempt(
+        &self,
+        generation: u64,
+        attempt: DeviceAttempt,
+    ) -> Result<String, ServiceError> {
+        self.prune_attempts();
+        crate::requests::check()?;
+        let mut state = self.state.lock().expect("GFN state poisoned");
+        if state.login_generation != generation {
+            return Err(ServiceError::invalid("QR login was replaced or cancelled"));
+        }
+        let attempt_id = random_attempt_id();
+        state.attempts.insert(attempt_id.clone(), attempt);
+        Ok(attempt_id)
+    }
+
+    fn drop_attempt(&self, attempt_id: &str) {
+        self.state
+            .lock()
+            .expect("GFN state poisoned")
+            .attempts
+            .remove(attempt_id);
+    }
+
+    /// Keeps an approved sign-in until the app completes it.
+    fn authorize_attempt(&self, attempt_id: &str, session: AuthSession) -> Value {
+        let mut state = self.state.lock().expect("GFN state poisoned");
+        let Some(stored) = state.attempts.get_mut(attempt_id) else {
+            return json!({"status":"expired", "error":"QR login was cancelled"});
+        };
+        stored.pending_session = Some(session);
+        json!({"status":"authorized"})
     }
 
     pub fn poll_device_login(&self, params: &Value) -> Result<Value, ServiceError> {
@@ -827,6 +878,9 @@ impl GfnService {
             service: self,
             attempt_id,
         };
+        if let Some(listener) = &attempt.chizui_callback {
+            return self.poll_chizui_login(attempt_id, listener);
+        }
         let form = [
             ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
             ("device_code", attempt.device_code.as_str()),
@@ -906,19 +960,9 @@ impl GfnService {
             provider: attempt.provider,
             tokens,
             user,
+            chizui_jwt_token: None,
         };
-        if let Some(stored) = self
-            .state
-            .lock()
-            .expect("GFN state poisoned")
-            .attempts
-            .get_mut(attempt_id)
-        {
-            stored.pending_session = Some(session);
-        } else {
-            return Ok(json!({"status":"expired", "error":"QR login was cancelled"}));
-        }
-        Ok(json!({"status":"authorized"}))
+        Ok(self.authorize_attempt(attempt_id, session))
     }
 
     pub fn complete_device_login(&self, params: &Value) -> Result<Value, ServiceError> {
@@ -973,12 +1017,7 @@ impl GfnService {
     }
 
     pub fn cancel_device_login(&self, params: &Value) -> Result<Value, ServiceError> {
-        let attempt_id = required_param(params, "attemptId")?;
-        self.state
-            .lock()
-            .expect("GFN state poisoned")
-            .attempts
-            .remove(attempt_id);
+        self.drop_attempt(required_param(params, "attemptId")?);
         Ok(json!({"cancelled":true}))
     }
 
@@ -1091,16 +1130,17 @@ impl GfnService {
 
         let needs_refresh = force
             || current.tokens.expiry(purpose) <= now_ms().saturating_add(TOKEN_REFRESH_WINDOW_MS);
-        let needs_client_token = current
-            .tokens
-            .client_token
-            .as_deref()
-            .unwrap_or("")
-            .is_empty()
-            || current
+        let needs_client_token = current.chizui_jwt_token.is_none()
+            && (current
                 .tokens
-                .client_token_expires_at
-                .is_none_or(|expiry| expiry <= now_ms() + CLIENT_TOKEN_REFRESH_WINDOW_MS);
+                .client_token
+                .as_deref()
+                .unwrap_or("")
+                .is_empty()
+                || current
+                    .tokens
+                    .client_token_expires_at
+                    .is_none_or(|expiry| expiry <= now_ms() + CLIENT_TOKEN_REFRESH_WINDOW_MS));
         if self
             .state
             .lock()
@@ -1310,15 +1350,23 @@ impl GfnService {
         deadline: Instant,
     ) -> Value {
         let remote = if let Some(session) = session.filter(|_| Instant::now() < deadline) {
-            match self
-                .client
-                .delete(&self.endpoints.revoke)
+            // Revoking at NVIDIA would also end the grant that the ChizuiLogin server renews with.
+            let request = match session.chizui_jwt_token.as_deref() {
+                Some(token) => self
+                    .client
+                    .post(format!("{}/api/auth/revoke", self.endpoints.chizui))
+                    .bearer_auth(token),
+                None => self
+                    .client
+                    .delete(&self.endpoints.revoke)
+                    .bearer_auth(&session.tokens.access_token),
+            };
+            match request
                 .timeout(
                     deadline
                         .saturating_duration_since(Instant::now())
                         .max(Duration::from_millis(1)),
                 )
-                .bearer_auth(&session.tokens.access_token)
                 .header(ACCEPT, "application/json")
                 .send()
             {
@@ -2940,11 +2988,15 @@ impl GfnService {
             provider: session.provider.clone(),
             tokens,
             user: session.user.clone(),
+            chizui_jwt_token: session.chizui_jwt_token.clone(),
         };
         self.store_refreshed_session(updated)
     }
 
     fn refresh_session(&self, session: &AuthSession) -> Result<AuthSession, ServiceError> {
+        if let Some(token) = session.chizui_jwt_token.as_deref() {
+            return self.renew_from_chizui(session, token);
+        }
         let mut errors = Vec::new();
         if let Some(client_token) = session.tokens.client_token.as_deref().filter(|_| {
             session
@@ -3085,6 +3137,7 @@ impl GfnService {
             provider: session.provider.clone(),
             tokens,
             user,
+            chizui_jwt_token: session.chizui_jwt_token.clone(),
         })
     }
 
@@ -3698,6 +3751,7 @@ fn provider_result(state: &ServiceState) -> Value {
             providers.push(LoginProvider::default_nvidia());
         }
     }
+    providers.push(chizui::provider());
     json!({"providers":providers,"defaultProviderIdpId":state.providers_default,"generation":state.generation,
         "clockSkewMs":state.clock_skew_ms.filter(|skew| clock_skew_error(*skew).is_some()),"discovery":{
         "state":if state.providers_error.is_some() {"degraded"} else {"ready"},
@@ -4054,6 +4108,7 @@ pub(crate) mod tests {
         DeviceAttempt {
             provider: LoginProvider::default_nvidia(),
             device_code: "private-device-sentinel".into(),
+            chizui_callback: None,
             expires_at: now_ms() + 60_000,
             deadline: Instant::now() + Duration::from_secs(60),
             interval_seconds: 7,
@@ -4781,6 +4836,7 @@ pub(crate) mod tests {
                 userinfo: url.to_owned(),
                 device_authorize: url.to_owned(),
                 revoke: format!("{url}/assets/v2/Tokens?level=client"),
+                chizui: url.to_owned(),
                 ..Endpoints::default()
             },
             path.clone(),
@@ -4822,6 +4878,7 @@ pub(crate) mod tests {
                 DeviceAttempt {
                     provider: LoginProvider::default_nvidia(),
                     device_code: "test-device".into(),
+                    chizui_callback: None,
                     expires_at: now_ms() + 60_000,
                     deadline: Instant::now() + Duration::from_secs(60),
                     interval_seconds: 5,
@@ -4885,6 +4942,7 @@ pub(crate) mod tests {
                 DeviceAttempt {
                     provider: LoginProvider::default_nvidia(),
                     device_code: "test-device".into(),
+                    chizui_callback: None,
                     expires_at: now_ms() + 60_000,
                     deadline: Instant::now() + Duration::from_secs(60),
                     interval_seconds: 5,

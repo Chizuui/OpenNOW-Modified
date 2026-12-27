@@ -4229,7 +4229,8 @@ QtObject {
             } else if (requestId === root.deviceStartRequestId) {
                 root.authChallenge = result
                 root.authState = "waiting"
-                root.authMessage = qsTr("Scan the QR code or enter %1").arg(result.userCode)
+                root.authMessage = result.userCode ? qsTr("Scan the QR code or enter %1").arg(result.userCode)
+                    : qsTr("Finish signing in in your browser…")
                 root.deviceStartRequestId = ""
                 root.devicePollTimer.interval = Math.max(1000, Number(result.intervalSeconds || 5) * 1000)
                 root.devicePollTimer.restart()

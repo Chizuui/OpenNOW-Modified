@@ -23,6 +23,7 @@ pub struct Endpoints {
     pub account_linking: str = "https://als.geforcenow.com/v1"
     pub subscription: str = "https://mes.geforcenow.com/v4/subscriptions"
     pub dlss_games: str = core_gfn.gfn.dlss_support.LIST_URL
+    pub chizui: str = "https://gfn.chizuui.com"
     /// Always `None` in the program: tests read server info from a local server instead.
     priv server_info: Option<str> = .None
 }
@@ -65,7 +66,7 @@ priv fn accepted_auth_body(context: str, move response: base.http.Response) -> c
     auth_body(move response)?
 }
 
-priv fn AuthApi.exchange(api: AuthApi, request: base.http.Request, context: str) -> base.http.Response needs { base.net.Online } fails { ServiceError } {
+pub fn AuthApi.exchange(api: AuthApi, request: base.http.Request, context: str) -> base.http.Response needs { base.net.Online } fails { ServiceError } {
     api.client.send(request) catch { e => fail ServiceError.network(context, e) }
 }
 
@@ -247,6 +248,7 @@ priv fn AuthApi.renew(api: AuthApi, fields: Vec<(str, str)>, client_id: str, con
 /// Renews the sign-in with its client token, then with its refresh token. The client the tokens
 /// were issued to must ask.
 pub fn AuthApi.refresh(api: AuthApi, session: AuthSession) -> AuthSession needs { base.net.Online, base.crypto.Native, std.sys.Clock } fails { ServiceError } {
+    if session.chizui_jwt_token is .Some(token) { return api.renew_from_chizui(session, token)? }
     let tokens = session.tokens
     let errors: Vec<ServiceError> = []
     if tokens.client_token is .Some(token) {
@@ -289,11 +291,12 @@ priv fn AuthApi.renewed_session(api: AuthApi, session: AuthSession, payload: cor
     AuthSession { provider: session.provider.clone(), tokens, user }
 }
 
-/// Asks NVIDIA to revoke the sign-in, for at most `timeout_ns`; whether it agreed.
+/// Asks whoever renews the sign-in to revoke it, for at most `timeout_ns`; whether it agreed.
+/// Revoking at NVIDIA would also end the grant that the ChizuiLogin server renews with.
 pub fn AuthApi.revoke(api: AuthApi, session: AuthSession, timeout_ns: u64) -> bool needs { base.net.Online } {
-    let request = base.http.Request.delete(api.endpoints.revoke)
+    let request = if session.chizui_jwt_token.is_some() { base.http.Request.post("${api.endpoints.chizui}/api/auth/revoke") } else { base.http.Request.delete(api.endpoints.revoke) }
     request.timeout(std.time.nanos(std.num.max(timeout_ns, 1_000_000)))
-    request.bearer_auth(session.tokens.access_token)
+    request.bearer_auth(session.chizui_jwt_token ?? session.tokens.access_token)
     request.header("accept", "application/json")
     match move (try api.client.send(request)) {
         .Ok(response) => {

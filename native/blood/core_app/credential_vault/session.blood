@@ -55,7 +55,8 @@ pub fn session_text(session: core_gfn.gfn.AuthSession) -> str {
     add_if_text(mut user, "email", session.user.email)
     add_if_text(mut user, "avatarUrl", session.user.avatar_url)
     add_text(mut user, "membershipTier", session.user.membership_tier)
-    "{\"provider\":${compact(provider)},\"tokens\":${compact(tokens)},\"user\":${compact(user)}}"
+    let renewal = match session.chizui_jwt_token { .Some(token) => ",\"chizui_jwt_token\":${core_app.json.string(token).to_text()}", .None => "" }
+    "{\"provider\":${compact(provider)},\"tokens\":${compact(tokens)},\"user\":${compact(user)}$renewal}"
 }
 
 /// A saved document that does not have the shape it must have.
@@ -117,6 +118,7 @@ pub fn session_from(at: core_app.json.Ref) -> core_gfn.gfn.AuthSession fails { M
             avatar_url: text_if_any(user.index("avatarUrl"))?
             membership_tier: need_text(user.index("membershipTier"))?
         }
+        chizui_jwt_token: text_if_any(at.index("chizui_jwt_token"))?
     }
 }
 

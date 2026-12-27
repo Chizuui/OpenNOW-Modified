@@ -1,0 +1,133 @@
+namespace core_gfn.gfn
+
+const RENEWAL: str = "private-chizui-token"
+
+priv fn server_session(user: str, access: str, expires_at: u64) -> str {
+    r#"{"status":"success","data":{"provider":{"idpId":"IDP","code":"NVIDIA","displayName":"NVIDIA","streamingServiceUrl":"URL"},"tokens":{"accessToken":"ACCESS","idToken":"stale.id.token","clientToken":"server-grant","clientTokenExpiresAt":4000000000000,"expiresAt":EXPIRY,"authClientId":null},"user":{"userId":"USER","displayName":"Test","membershipTier":"FREE"}}}"#
+        .replace("IDP", DEFAULT_IDP_ID).replace("URL", DEFAULT_STREAMING_URL).replace("ACCESS", access).replace("EXPIRY", "$expires_at").replace("USER", user)
+}
+
+priv fn chizui_fixture(lifetime_ms: u64) -> AuthSession needs { std.sys.Clock } {
+    let session = auth_fixture("user")
+    session.tokens.expires_at = now_ms() + lifetime_ms
+    session.chizui_jwt_token = .Some(RENEWAL)
+    session
+}
+
+/// Visits the login's callback as a browser does and returns the page it shows.
+priv fn visit(port: u16, target: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let connection = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move connection)
+    std.sys.Net.send(connection, std.bytes.of_str("GET $target HTTP/1.1\r\nHost: localhost\r\n\r\n"))?
+    let page = std.bytes.Bytes.new()
+    while std.sys.Net.recv(connection, mut page)? > 0 {}
+    std.text.from_utf8_lossy(page)
+}
+
+test "a chizui browser sign in exchanges the code and keeps credentials private" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let a = open_accounts(server.url(), dir)?
+        defer Accounts.release(move a)
+        let challenge = a.start_device_login(js("{\"providerIdpId\":\"chizui\"}"))?
+        assert challenge.index("userCode").is_str("") && challenge.index("qrRows").len() == 0
+        let page_url = std.url.parse(challenge.index("verificationUriComplete").str_or(""))?
+        let port = (core_app.text.parse_u32(core_app.network.query_value(page_url, "callback_port") ?? "") ?? 0).to_u16()
+        let attempt = core_app.json.Object.new().with("attemptId", challenge.index("attemptId").to_value()).into_value()
+        assert a.poll_device_login(attempt)?.index("status").is_str("pending")
+        scope {
+            let serving = fork {
+                server.answer(2) { request =>
+                    if request.starts_with("POST ") { answered(200, "{\"token\":\"$RENEWAL\"}") }
+                    else { answered(200, server_session("user", "test-access", now_ms() + 3_600_000)) }
+                }
+            }
+            let browser = fork { (visit(port, "/favicon.ico") ?? "", visit(port, "/?code=CHIZUI_ctc_once") ?? "") }
+            let status = "pending"
+            let deadline = std.sys.Clock.now() + PATIENCE_NS
+            while status == "pending" && std.sys.Clock.now() < deadline {
+                std.sys.Clock.sleep(std.time.millis(50))
+                status = match try a.poll_device_login(attempt) { .Ok(value) => value.index("status").str_or(""), .Err(e) => e.message.clone() }
+            }
+            let pages = std.tasks.Task.join_ok(move browser)
+            let requests = std.tasks.Task.join_ok(move serving)
+            assert status == "authorized"
+            assert pages.0.starts_with("HTTP/1.1 204") && pages.1.contains("ChizuiLogin complete")
+            assert requests[0].starts_with("POST /api/auth/exchange ") && requests[0].contains("\"code\":\"ctc_once\"")
+            assert requests[1].starts_with("GET /api/gfn/tokens ") && requests[1].contains("Bearer $RENEWAL")
+        }
+        let completed = a.complete_device_login(attempt)?
+        assert completed.index("session").index("user").index("userId").is_str("user")
+        assert is_public(completed) && !completed.to_text().contains(RENEWAL)
+        let .Some(saved) = a.vault.load("user")? else { assert false; return }
+        assert saved.chizui_jwt_token == .Some(RENEWAL)
+        assert saved.tokens.client_token.is_none() && saved.tokens.refresh_token.is_none()
+    }
+}
+
+test "a chizui renewal neither uses nvidia nor forgets the account when it fails" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let soon = now_ms() + 1000
+        let later = now_ms() + 3_600_000
+        let replies: Vec<(u16, str, bool)> = [
+            (200, server_session("user", "renewed-access", later), true),
+            (500, "{}", false),
+            (401, "{\"error\":\"token_revoked\"}", false),
+            (400, "{\"error\":\"invalid_grant\"}", false),
+            (200, server_session("user", "refused-by-nvidia", 0), false),
+            (200, server_session("user", "not-renewed", soon), false),
+            (200, server_session("someone-else", "other", later), false),
+        ]
+        for (status, body, renews) in replies {
+            let temp = std.r#test.TempDir.with_prefix("accounts")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.path().clone()
+            let server = base.fixture.Server.new()?
+            defer base.fixture.Server.release(move server)
+            let a = open_accounts(server.url(), dir)?
+            defer Accounts.release(move a)
+            a.vault.save(chizui_fixture(0))?
+            put_session(a, chizui_fixture(0))
+            scope {
+                let serving = fork { server.answer(1) { _ => answered(status, body) } }
+                let resolved = a.operation.with { _ => resolve_locked(a, .ServiceId, false) }
+                let requests = std.tasks.Task.join_ok(move serving)
+                assert requests[0].starts_with("GET /api/gfn/tokens?gfn_user_id=user ")
+                assert resolved.session.is_some() == renews
+            }
+            let .Some(saved) = a.vault.load("user")? else { assert false; return }
+            assert saved.chizui_jwt_token == .Some(RENEWAL)
+        }
+    }
+}
+
+test "signing out of chizui leaves the nvidia grant to the server" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let a = open_accounts(server.url(), dir)?
+        defer Accounts.release(move a)
+        put_session(a, chizui_fixture(3_600_000))
+        scope {
+            let serving = fork { server.answer(1) { _ => answered(200, "{}") } }
+            let signed_out = try a.logout()
+            let requests = std.tasks.Task.join_ok(move serving)
+            let result = signed_out?
+            assert requests[0].starts_with("POST /api/auth/revoke ") && requests[0].contains("Bearer $RENEWAL")
+            assert result.index("cleanup").index("remoteRevoke").is_str("complete")
+        }
+    }
+}

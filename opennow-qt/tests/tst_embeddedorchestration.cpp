@@ -422,6 +422,19 @@ private slots:
         QVERIFY(!engine.evaluate(QStringLiteral("pendingStaySignedIn")).toBool());
     }
 
+    void aSignInWithoutACodeSendsTheUserToTheBrowser()
+    {
+        QJSEngine engine;
+        QVERIFY(prepareAuthentication(engine));
+        const auto message = [&engine](const char *userCode) {
+            return engine.evaluate(QStringLiteral("deviceStartRequestId='start'; onResponseReceived('start',{attemptId:'a',userCode:'%1',qrRows:[]}); authMessage")
+                .arg(QString::fromLatin1(userCode))).toString();
+        };
+        QVERIFY(message("ABCD").contains(QStringLiteral("QR code")));
+        QCOMPARE(message(""), QStringLiteral("Finish signing in in your browser…"));
+        QCOMPARE(engine.evaluate(QStringLiteral("authState")).toString(), QStringLiteral("waiting"));
+    }
+
     void addingAnAccountFinishesWithoutSignedInChanging()
     {
         QJSEngine engine;

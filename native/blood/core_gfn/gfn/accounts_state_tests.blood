@@ -20,6 +20,7 @@ priv fn open_accounts(url: str, dir: str) -> Accounts needs { base.net.Online, s
         userinfo: url.clone()
         device_authorize: url.clone()
         revoke: "$url/assets/v2/Tokens?level=client"
+        chizui: url.clone()
     }
     let a = Accounts.new(
         AuthApi { client: move client, endpoints, device_id: "device" },

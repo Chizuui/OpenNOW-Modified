@@ -67,6 +67,9 @@ pub struct Accounts {
     priv operation: Mutex<bool>
     priv discovery: Mutex<bool>
     priv state: Mutex<AccountState>
+    /// Where the browser reports back to a ChizuiLogin sign-in; taken before `state`.
+    // ponytail: signing out leaves it open until the next sign-in or exit, which is one idle port.
+    priv listener: Mutex<Option<std.os.Fd>>
 }
 
 pub fn Accounts.new(
@@ -84,11 +87,12 @@ pub fn Accounts.new(
         operation: Mutex.new(false)
         discovery: Mutex.new(false)
         state: Mutex.new(AccountState {})
+        listener: Mutex.new(.None)
     }
 }
 
 pub fn Accounts.release(move a: Accounts) needs { base.net.Online } {
-    let Accounts { api, vault, profiles, connections, operation, discovery, state, .. } = move a
+    let Accounts { api, vault, profiles, connections, operation, discovery, state, listener, .. } = move a
     core_app.account_connections.AccountConnectionsService.release(move connections)
     AuthApi.release(move api)
     core_app.credential_vault.CredentialVault.release(move vault)
@@ -96,6 +100,7 @@ pub fn Accounts.release(move a: Accounts) needs { base.net.Online } {
     let _ = Mutex.into_inner(move operation)
     let _ = Mutex.into_inner(move discovery)
     let _ = Mutex.into_inner(move state)
+    close_listener(Mutex.into_inner(move listener))
 }
 
 /// The installation's ID, sent with sign-in and session requests.
@@ -118,6 +123,7 @@ priv fn providers_value(s: AccountState, now: u64) -> core_app.json.Value {
         }
         if !has_default { listed.push(LoginProvider.default_nvidia().to_value()) }
     }
+    listed.push(LoginProvider.chizui().to_value())
     let skew: core_app.json.Value = .Null
     if s.clock_skew_ms is .Some(ms) { if clock_skew_error(ms).is_some() { skew = core_app.json.i64(ms) } }
     let retry_at = s.providers_retry_ns ?? 0
@@ -203,6 +209,8 @@ pub fn Accounts.start_device_login(a: Accounts, params: core_app.json.Value) -> 
         s.attempt = .None
         s.login_generation
     }
+    a.stop_listening()
+    if params.index("providerIdpId").is_str(CHIZUI_IDP_ID) { return a.start_chizui_login(login)? }
     std.sys.Stdio.eprintln("auth: starting device authorization")
     let _ = a.providers()?
     let (offered, preferred) = a.state.with { s => (offered_providers(s), s.providers_default.clone()) }
@@ -218,8 +226,6 @@ pub fn Accounts.start_device_login(a: Accounts, params: core_app.json.Value) -> 
     let expires_at = now_ms() + challenge.lifetime_s * 1000
     let attempt_id = random_attempt_id()
     std.sys.Stdio.eprintln("auth: prepared device authorization challenge")
-    a.prune_attempts()
-    core_app.requests.check()?
     let now = std.sys.Clock.now()
     let attempt = DeviceAttempt {
         id: attempt_id.clone()
@@ -232,12 +238,7 @@ pub fn Accounts.start_device_login(a: Accounts, params: core_app.json.Value) -> 
         in_flight: false
         pending_session: .None
     }
-    let current = a.state.with { s =>
-        let current = s.login_generation == login
-        if current { s.attempt = .Some(attempt.clone()) }
-        current
-    }
-    if !current { fail ServiceError.invalid("QR login was replaced or cancelled") }
+    a.install_attempt(login, attempt)?
     core_app.json.Object.new()
         .with("attemptId", core_app.json.string(attempt_id))
         .with("userCode", core_app.json.string(challenge.user_code))
@@ -247,6 +248,17 @@ pub fn Accounts.start_device_login(a: Accounts, params: core_app.json.Value) -> 
         .with("intervalSeconds", core_app.json.u64(challenge.interval_s))
         .with("qrRows", core_app.json.strings(core_gfn.qr.rows(challenge.verification_uri_complete) ?? []))
         .into_value()
+}
+
+pub fn Accounts.install_attempt(a: Accounts, login: u64, attempt: DeviceAttempt) -> () needs { AccountWork } fails { ServiceError } {
+    a.prune_attempts()
+    core_app.requests.check()?
+    let current = a.state.with { s =>
+        let current = s.login_generation == login
+        if current { s.attempt = .Some(attempt.clone()) }
+        current
+    }
+    if !current { fail ServiceError.invalid("QR login was replaced or cancelled") }
 }
 
 /// The providers a person can pick, never empty.
@@ -335,6 +347,7 @@ pub fn Accounts.poll_device_login(a: Accounts, params: core_app.json.Value) -> c
 }
 
 priv fn Accounts.ask_attempt(a: Accounts, attempt_id: str, attempt: DeviceAttempt, params: core_app.json.Value) -> core_app.json.Value needs { AccountWork } fails { ServiceError } {
+    if attempt.provider.idp_id == CHIZUI_IDP_ID { return a.ask_chizui(attempt_id)? }
     let (approved, payload) = a.api.exchange_device_code(attempt.device_code)?
     check_attempt(a, attempt_id)?
     if !approved { return a.refused_attempt(attempt_id, attempt, payload.index("error").str_or(""), params)? }
@@ -349,7 +362,11 @@ priv fn Accounts.ask_attempt(a: Accounts, attempt_id: str, attempt: DeviceAttemp
     check_attempt(a, attempt_id)?
     let user = a.api.user_info(tokens)?
     check_attempt(a, attempt_id)?
-    let session = AuthSession { provider: attempt.provider.clone(), tokens, user }
+    a.authorize_attempt(attempt_id, AuthSession { provider: attempt.provider.clone(), tokens, user })
+}
+
+/// Keeps an approved sign-in until the app completes it.
+pub fn Accounts.authorize_attempt(a: Accounts, attempt_id: str, session: AuthSession) -> core_app.json.Value {
     let stored = a.state.with { s =>
         match find_attempt(s, attempt_id) {
             .Some(found) => {
@@ -523,7 +540,7 @@ priv fn resolve_locked(a: Accounts, purpose: TokenPurpose, force: bool) -> Resol
     let kept: Option<AuthSession> = if usable { .Some(current.clone()) } else { .None }
     if !passed(retry_ns, std.sys.Clock.now()) { return resolved(kept, false, "deferred", "Authentication renewal is temporarily deferred.") }
     if force || current.tokens.needs_refresh(purpose, wall) { return a.renew_locked(current, purpose, force) }
-    if !current.tokens.needs_client_token(wall) { return resolved(.Some(current.clone()), false, "not_attempted", "Session token is still valid.") }
+    if current.chizui_jwt_token.is_some() || !current.tokens.needs_client_token(wall) { return resolved(.Some(current.clone()), false, "not_attempted", "Session token is still valid.") }
     match try a.api.with_client_token(current.tokens) {
         .Ok(tokens) => {
             let updated = current.clone()

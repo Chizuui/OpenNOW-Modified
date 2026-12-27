@@ -1,0 +1,236 @@
+/// ChizuiLogin: a token server that signs in and renews on the user's behalf.
+///
+/// It is offered as one more provider of the device sign-in. The browser reports back to a loopback
+/// listener instead of NVIDIA being polled; everything else is the device sign-in's.
+///
+/// The server owns NVIDIA's grants and renews with them. A second user of the same grants gets them
+/// revoked for both, so this client keeps none, never renews with NVIDIA itself, and signs out of the
+/// server only.
+namespace core_gfn.gfn
+
+const CHIZUI_IDP_ID: str = "chizui"
+const CHIZUI_LOGIN_S: u64 = 120
+const CHIZUI_POLL_S: u64 = 1
+const CHIZUI_REQUEST_S: i64 = 10
+/// Connections looked at per poll: a browser also opens spare ones and asks for a favicon.
+const CHIZUI_CONNECTIONS_PER_POLL: u64 = 16
+
+pub fn LoginProvider.chizui() -> LoginProvider {
+    LoginProvider {
+        idp_id: CHIZUI_IDP_ID
+        code: "CHIZUI"
+        display_name: "ChizuiLogin"
+        streaming_service_url: DEFAULT_STREAMING_URL
+        priority: 999
+    }
+}
+
+@derive(Eq, Show)
+priv enum BrowserAnswer {
+    /// A favicon, a spare connection or a bare visit.
+    Ignored
+    Declined
+    Code(str)
+}
+
+priv fn read_answer(request: [u8]) -> BrowserAnswer {
+    let .Some(url) = core_app.account_connections.request_url(request) else { return .Ignored }
+    let code = core_app.network.query_value(url, "code") ?? ""
+    if !code.is_empty() { return .Code(code) }
+    if (core_app.network.query_value(url, "error") ?? "").is_empty() { .Ignored } else { .Declined }
+}
+
+/// The page the browser shows for `answer`.
+priv fn answer_page(answer: BrowserAnswer) -> str {
+    let text: str = match answer {
+        .Ignored => return "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+        .Declined => "ChizuiLogin was cancelled or failed. You can close this window and return to OpenNOW."
+        .Code(_) => "ChizuiLogin complete. You can close this window and return to OpenNOW."
+    }
+    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${text.len()}\r\nConnection: close\r\n\r\n$text"
+}
+
+/// What the browser has reported so far, without waiting for it.
+priv fn receive_answer(listener: std.os.Fd) -> BrowserAnswer needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let never = std.sync.WaitFlag.new()
+    for _ in 0..CHIZUI_CONNECTIONS_PER_POLL {
+        let connection = match move (try std.sys.Net.accept_nonblocking(listener)) { .Ok(fd) => fd, .Err(_) => return .Ignored }
+        defer std.sys.Net.close_quiet(move connection)
+        let request: Option<std.bytes.Bytes> = try core_app.account_connections.read_request(connection, never)
+        let answer: BrowserAnswer = match request { .Some(bytes) => read_answer(bytes), .None => .Ignored }
+        let _ = try std.sys.Net.send(connection, std.bytes.of_str(answer_page(answer)))
+        if answer != .Ignored { return answer }
+    }
+    .Ignored
+}
+
+priv fn close_listener(move listener: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move listener { .Some(fd) => std.sys.Net.close_quiet(move fd), .None => {} }
+}
+
+pub fn Accounts.start_chizui_login(a: Accounts, login: u64) -> core_app.json.Value needs { AccountWork } fails { ServiceError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch {
+        e => fail ServiceError.new("network_error", "ChizuiLogin could not listen for the browser: ${core_app.io_text(e)}")
+    }
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let ready = port != 0 && (try std.sys.Net.set_nonblocking(listener, true)).is_ok()
+    let slot: Option<std.os.Fd> = .Some(move listener)
+    if !ready {
+        close_listener(move slot)
+        fail ServiceError.new("network_error", "ChizuiLogin could not listen for the browser")
+    }
+    let attempt_id = random_attempt_id()
+    let expires_at = now_ms() + CHIZUI_LOGIN_S * 1000
+    let now = std.sys.Clock.now()
+    let attempt = DeviceAttempt {
+        id: attempt_id.clone()
+        provider: LoginProvider.chizui()
+        device_code: ""
+        expires_at
+        deadline_ns: now + CHIZUI_LOGIN_S * SECOND_NS
+        interval_s: CHIZUI_POLL_S
+        next_poll_ns: now
+        in_flight: false
+        pending_session: .None
+    }
+    let refused: Option<ServiceError> = .None
+    // Together, so that the listener kept is always the current attempt's.
+    let unused: Option<std.os.Fd> = a.listener.with { mut kept =>
+        match try a.install_attempt(login, attempt) {
+            .Ok(_) => std.mem.replace(mut kept, std.mem.take(mut slot))
+            .Err(e) => {
+                refused = .Some(e.clone())
+                std.mem.take(mut slot)
+            }
+        }
+    }
+    close_listener(move unused)
+    close_listener(move slot)
+    if refused is .Some(error) { fail error.clone() }
+    let server = a.api.endpoints.chizui.clone()
+    core_app.json.Object.new()
+        .with("attemptId", core_app.json.string(attempt_id))
+        // Only a browser on this computer can reach the listener, so there is nothing to scan.
+        .with("userCode", core_app.json.string(""))
+        .with("qrRows", core_app.json.empty_array())
+        .with("verificationUri", core_app.json.string(server))
+        .with("verificationUriComplete", core_app.json.string("$server/?callback_port=$port&prompt=select_account"))
+        .with("expiresAt", core_app.json.u64(expires_at))
+        .with("intervalSeconds", core_app.json.u64(CHIZUI_POLL_S))
+        .into_value()
+}
+
+/// Stops listening for the browser.
+pub fn Accounts.stop_listening(a: Accounts) needs { std.sys.Net } {
+    let kept: Option<std.os.Fd> = a.listener.with { mut kept => std.mem.take(mut kept) }
+    close_listener(move kept)
+}
+
+priv fn Accounts.drop_attempt(a: Accounts, attempt_id: str) {
+    a.state.with { s => if find_attempt(s, attempt_id).is_some() { s.attempt = .None } }
+}
+
+pub fn Accounts.ask_chizui(a: Accounts, attempt_id: str) -> core_app.json.Value needs { AccountWork } fails { ServiceError } {
+    let (answer, port): (BrowserAnswer, u16) = a.listener.with { kept =>
+        check_attempt(a, attempt_id)?
+        match kept {
+            .Some(listener) => (receive_answer(listener), std.sys.Net.local_port(listener) ?? 0)
+            .None => (BrowserAnswer.Declined, 0)
+        }
+    }
+    if answer is .Ignored { return wait_status("pending", CHIZUI_POLL_S * 1000, CHIZUI_POLL_S) }
+    a.stop_listening()
+    let .Code(code) = answer else {
+        a.drop_attempt(attempt_id)
+        return login_status("access_denied", "ChizuiLogin was cancelled or failed")
+    }
+    match try a.api.redeem_chizui_code(code, port) {
+        .Ok(session) => {
+            check_attempt(a, attempt_id)?
+            a.authorize_attempt(attempt_id, session)
+        }
+        .Err(e) => {
+            // The code works once, so polling this attempt again cannot succeed.
+            a.drop_attempt(attempt_id)
+            fail e.clone()
+        }
+    }
+}
+
+pub fn AuthApi.redeem_chizui_code(api: AuthApi, answered: str, port: u16) -> AuthSession needs { base.net.Online, std.sys.Clock } fails { ServiceError } {
+    let code: str = if answered.starts_with("CHIZUI_") { answered[7..].clone() } else { answered.clone() }
+    // Servers from before the exchange step put the token itself in the callback.
+    if !code.starts_with("ctc_") { return api.fetch_chizui_session(code, .None)? }
+    let request = base.http.Request.post("${api.endpoints.chizui}/api/auth/exchange")
+    request.json(core_app.json.Object.new()
+        .with("code", core_app.json.string(code))
+        .with("callbackPort", core_app.json.u64(port.to_u64()))
+        .into_value().to_text())
+    let payload = api.ask_chizui_server(request, "ChizuiLogin code exchange failed")?
+    api.fetch_chizui_session(required_string(payload, "token")?, .None)?
+}
+
+priv fn AuthApi.fetch_chizui_session(api: AuthApi, token: str, user_id: Option<str>) -> AuthSession needs { base.net.Online, std.sys.Clock } fails { ServiceError } {
+    let request = base.http.Request.get("${api.endpoints.chizui}/api/gfn/tokens")
+    request.bearer_auth(token)
+    if user_id is .Some(id) { request.query("gfn_user_id", id) }
+    let session = chizui_session_from(api.ask_chizui_server(request, "ChizuiLogin session request failed")?, now_ms())?
+    session.chizui_jwt_token = .Some(token.clone())
+    session
+}
+
+pub fn AuthApi.renew_from_chizui(api: AuthApi, session: AuthSession, token: str) -> AuthSession needs { base.net.Online, std.sys.Clock } fails { ServiceError } {
+    let renewed = api.fetch_chizui_session(token, .Some(session.user.user_id.clone()))?
+    if renewed.user.user_id != session.user.user_id {
+        fail ServiceError.new("session_identity_mismatch", "ChizuiLogin returned a different account")
+    }
+    if renewed.tokens.needs_refresh(.StarfleetAccess, now_ms()) {
+        fail ServiceError.new("session_refresh_failed", "ChizuiLogin could not renew the session yet")
+    }
+    renewed.provider = session.provider.clone()
+    renewed
+}
+
+priv fn AuthApi.ask_chizui_server(api: AuthApi, request: base.http.Request, context: str) -> core_app.json.Value needs { base.net.Online } fails { ServiceError } {
+    let asked = request.clone()
+    asked.timeout(std.time.seconds(CHIZUI_REQUEST_S))
+    asked.header("accept", "application/json")
+    let response = api.exchange(asked, context)?
+    let status = response.status
+    if !response.is_success() {
+        base.http.Response.release(move response)
+        // Without the server's own words: naming a revoked grant would delete the saved account.
+        fail ServiceError.new(if status == 401 { "http_unauthorized" } else { "upstream_error" }, "$context (${core_gfn.cloudmatch.status_text(status)})")
+    }
+    auth_body(move response)?
+}
+
+/// The server's session. Sessions uploaded by older clients lack the issuing client and the
+/// provider's priority.
+priv fn chizui_session_from(payload: core_app.json.Value, now_ms: u64) -> AuthSession fails { ServiceError } {
+    let data = payload.index("data")
+    let provider = data.index("provider").to_value()
+    if data.index("provider").is_object() && provider.index("priority").is_null() { provider.set("priority", core_app.json.i64(0)) }
+    let tokens = data.index("tokens").to_value()
+    if data.index("tokens").is_object() && tokens.index("authClientId").is_null() { tokens.set("authClientId", core_app.json.string("")) }
+    let whole = core_app.json.Object.new()
+        .with("provider", move provider)
+        .with("tokens", move tokens)
+        .with("user", data.index("user").to_value())
+        .into_value()
+    let session: AuthSession = match try core_app.credential_vault.session_from(whole.root()) {
+        .Ok(read) => read.clone()
+        .Err(_) => fail ServiceError.new("upstream_error", "ChizuiLogin did not return a valid session")
+    }
+    if session.tokens.expires_at <= now_ms {
+        // The server answers so once NVIDIA has refused its grant.
+        fail ServiceError.new("session_refresh_failed", "The GeForce NOW session saved in ChizuiLogin has expired. Renew it on the ChizuiLogin website")
+    }
+    // The server renews by this expiry alone, so asking it any sooner returns the same tokens.
+    session.tokens.id_token_expires_at = .Some(session.tokens.expires_at)
+    session.tokens.refresh_token = .None
+    session.tokens.client_token = .None
+    session.tokens.client_token_expires_at = .None
+    session.tokens.client_token_lifetime_ms = .None
+    session
+}

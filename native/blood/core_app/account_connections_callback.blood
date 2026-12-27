@@ -15,13 +15,18 @@ priv enum Callback {
     Linked { display_name: Option<str>, expires_in: Option<str> }
 }
 
-priv fn read_callback(request: [u8], provider: str) -> Callback {
+/// The URL a browser asked the loopback listener for.
+pub fn request_url(request: [u8]) -> Option<std.url.Url> {
     let text = std.text.from_utf8_lossy(request)
     let line = text[..text.find("\n") ?? text.len()]
     let at: u64 = 0
     let _ = core_services.text.next_word(line, mut at)
     let target = match core_services.text.next_word(line, mut at) { .Some(found) => line[found.0..found.1].clone(), .None => "/" }
-    let .Ok(url) = try core_app.network.parse_url("http://localhost$target") else {
+    (try core_app.network.parse_url("http://localhost$target")).ok()
+}
+
+priv fn read_callback(request: [u8], provider: str) -> Callback {
+    let .Some(url) = request_url(request) else {
         return .Failed { message: "Invalid account-link callback", redirect: false }
     }
     let pairs = core_app.network.query_pairs(url)
@@ -104,7 +109,7 @@ priv fn serve_callback(listener: std.os.Fd, provider: str, cancelled: std.sync.W
 }
 
 /// One read, which is all the request line needs.
-priv fn read_request(connection: std.os.Fd, cancelled: std.sync.WaitFlag) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { core_app.Failure, std.sys.IoError } {
+pub fn read_request(connection: std.os.Fd, cancelled: std.sync.WaitFlag) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { core_app.Failure, std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     defer { let _ = try std.sys.Poll.close(mut poller) }
     std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(connection), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?

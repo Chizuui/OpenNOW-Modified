@@ -67,6 +67,8 @@ pub struct AuthSession {
     pub provider: LoginProvider
     pub tokens: AuthTokens
     pub user: AuthUser
+    /// Set when ChizuiLogin signed in: the credential that renews the session there.
+    pub chizui_jwt_token: Option<str> = .None
 }
 
 /// Which credential a request needs to outlive its call.

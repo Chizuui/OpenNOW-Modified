@@ -560,9 +560,10 @@ FocusScope {
                                 y: codeBlock.stacked && qrBox.visible ? qrBox.height + DesktopTokens.px(22) : Math.max(0, (qrBox.height - implicitHeight) / 2)
                                 width: parent.width - x
                                 spacing: DesktopTokens.px(10)
-                                MonoText { width: parent.width; text: qsTr("OR ENTER THIS CODE"); wrapMode: Text.WordWrap }
+                                MonoText { width: parent.width; visible: !root.challenge || !!root.challenge.userCode; text: qsTr("OR ENTER THIS CODE"); wrapMode: Text.WordWrap }
                                 MonoText {
                                     width: parent.width
+                                    visible: !root.challenge || !!root.challenge.userCode
                                     text: root.challenge ? String(root.challenge.userCode || "").toUpperCase() : qsTr("CREATING SECURE CODE…")
                                     color: DesktopTokens.text
                                     font.pixelSize: DesktopTokens.px(root.challenge ? 28 : 13)
@@ -772,7 +773,12 @@ FocusScope {
         function onAuthChallengeChanged() {
             root.challengeReceivedAt = Date.now()
             root.clockMs = root.challengeReceivedAt
-            if (ShellStore.authChallenge && !root.qrRequested)
+            if (!ShellStore.authChallenge)
+                return
+            // Some providers can only be approved on this computer, so they send nothing to scan.
+            if (!(ShellStore.authChallenge.qrRows || []).length)
+                root.qrRequested = false
+            if (!root.qrRequested)
                 Qt.openUrlExternally(ShellStore.authChallenge.verificationUriComplete || ShellStore.authChallenge.verificationUri)
         }
     }

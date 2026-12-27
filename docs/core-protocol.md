@@ -188,6 +188,12 @@ account generation.
 
 `auth.device.start` returns `attemptId`, `userCode`, verification URLs, `qrRows`,
 `expiresAt`, and `intervalSeconds`. Poll, complete, and cancel use `attemptId` only.
+`userCode` and `qrRows` are empty when only a browser on this computer can approve the
+sign-in; the shell then opens `verificationUriComplete`. The `chizui` provider works this
+way: ChizuiLogin's page returns a one-time code to a loopback listener that poll reads.
+Its server owns the NVIDIA grants, so the core stores none for such an account, renews
+only by asking that server, keeps the account when renewal fails, and signs out by
+revoking its ChizuiLogin session instead of the NVIDIA grant.
 The core compares the device authorization response's HTTP `Date` header with the
 local clock. When they differ by more than five minutes, start fails with
 `system_clock_wrong` and no attempt is created.
