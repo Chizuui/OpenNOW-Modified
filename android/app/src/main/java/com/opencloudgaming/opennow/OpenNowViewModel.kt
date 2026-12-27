@@ -2099,7 +2099,10 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 val serverUrl = state.value.settings.chizuiLoginUrl
                 authRepository.loginWithChizui(serverUrl, promptSelectAccount)
             }
-                .onSuccess { session -> completeLogin(session) }
+                .onSuccess { session ->
+                    partner?.switchAway()
+                    completeLogin(session)
+                }
                 .onFailure { error ->
                     if (error is CancellationException) return@onFailure
                     _state.update { it.copy(error = error.message ?: "ChizuiLogin failed", launchPhase = "", deviceLoginPrompt = null) }
