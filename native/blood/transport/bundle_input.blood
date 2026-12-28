@@ -28,7 +28,6 @@ linear struct BundleInput {
     codec: NvstInputCodec = NvstInputCodec {}
     delivery: NvstInputDelivery
     cursor: NvstCursorCapture = NvstCursorCapture {}
-    cursor_images: CursorImages = CursorImages {}
     sony: hid.HidSession
     rich_slots: u16 = 0
     generic: hid.GenericSession
@@ -345,11 +344,9 @@ fn BundleInput.receive_cursor(mut i: BundleInput, w: ReceiverWorker, channels: N
         i.cursor.notify(std.perf.now_ns())
         let cursor_id = if message.cursor_id is .Some(n) { "Some($n)" } else { "None" }
         let position = if message.position is .Some((x, y)) { "Some(($x, $y))" } else { "None" }
-        let confined = if message.confined is .Some(v) { "Some($v)" } else { "None" }
-        protocol.log.LogSink.stderr("NVST cursor wire rx: channel=$label id=ChannelId(${id.value}) command=0x${hex_u16(message.command)} offset=${message.start} cursorId=$cursor_id position=$position confined=$confined bytes=${message.end - message.start} raw=${diagnostic_hex(bytes[message.start..message.end], 512)}")
-        protocol.log.log_async("INFO", "nvst-cursor", "command=0x${hex_u16(message.command)} id=$cursor_id confined=$confined bytes=${message.end - message.start}")
-        if move message.normalized.take() is .Some(shape) {
-            let cursor = i.cursor_images.resolve(message.cursor_id, move shape)
+        let visible = if message.visible is .Some(v) { "Some($v)" } else { "None" }
+        protocol.log.LogSink.stderr("NVST cursor wire rx: channel=$label id=ChannelId(${id.value}) command=0x${hex_u16(message.command)} offset=${message.start} cursorId=$cursor_id position=$position visible=$visible bytes=${message.end - message.start} raw=${diagnostic_hex(bytes[message.start..message.end], 512)}")
+        if move message.normalized.take() is .Some(cursor) {
             protocol.log.LogSink.stderr("NVST cursor dispatch: source=$label type=${cursor[0]} id=${cursor[1]} bytes=${cursor.len()} raw=${diagnostic_hex(cursor, 512)}")
             w.emit(.Cursor { message: move cursor })
         }

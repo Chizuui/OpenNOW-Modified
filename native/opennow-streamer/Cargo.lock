@@ -1783,7 +1783,6 @@ name = "opennow-streamer-transport"
 version = "0.2.0"
 dependencies = [
  "aes",
- "base64",
  "crc32fast",
  "ctr",
  "fastrand",

@@ -1182,7 +1182,6 @@ if(BUILD_TESTING)
         opennow-platform-input
         opennow-platform-hdr
         Qt6::Test Qt6::Core Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Quick Qt6::QuickPrivate
-        SDL3::SDL3
         opennow-streamer-ffi)
     if(WIN32)
         target_link_libraries(opennow-streamvideo-tests PRIVATE user32)

@@ -51,9 +51,7 @@ use super::nvst_control::{
     FRAME_ACK_PAYLOAD_LEN, MAX_NACK_PACKET_COUNT, QOS_REPORT_INTERVAL, QosPacketSnapshot,
     QosReport, frame_ack, frame_invalidation_range, frame_pacing_report, idr_request, nack_v2,
 };
-use super::nvst_cursor::{
-    CursorCommand, CursorImages, NvstCursorCapture, valid_cursor_channel_message,
-};
+use super::nvst_cursor::{CursorCommand, NvstCursorCapture, valid_cursor_channel_message};
 use super::nvst_haptics::NvstHaptics;
 use super::nvst_input::{
     GenericHidMessage, NvstEncodedInput, NvstInputChannelState, NvstInputChannels, NvstInputCodec,
@@ -7701,7 +7699,6 @@ fn run_nvst_webrtc_bundle(
     let mut last_input_types = Vec::new();
     let mut mouse_motion_packets = 0_u64;
     let mut cursor_capture = NvstCursorCapture::default();
-    let mut cursor_images = CursorImages::default();
     let mut control_keepalive_at = next_control_keepalive(Instant::now());
     let mut control_keepalive_health = ControlKeepaliveHealth::default();
     let mut server_control_diagnostics = ServerControlDiagnostics::default();
@@ -8556,29 +8553,17 @@ fn run_nvst_webrtc_bundle(
                             for message in cursor_messages {
                                 cursor_capture.notify(Instant::now());
                                 eprintln!(
-                                    "NVST cursor wire rx: channel={label} id={:?} command=0x{:04x} offset={} cursorId={:?} position={:?} confined={:?} bytes={} raw={}",
+                                    "NVST cursor wire rx: channel={label} id={:?} command=0x{:04x} offset={} cursorId={:?} position={:?} visible={:?} bytes={} raw={}",
                                     data.id,
                                     message.command,
                                     message.offset,
                                     message.cursor_id,
                                     message.position,
-                                    message.confined,
+                                    message.visible,
                                     message.raw.len(),
                                     diagnostic_hex(&message.raw, 512),
                                 );
-                                opennow_streamer_protocol::log::log_async(
-                                    "INFO",
-                                    "nvst-cursor",
-                                    &format!(
-                                        "command=0x{:04x} id={:?} confined={:?} bytes={}",
-                                        message.command,
-                                        message.cursor_id,
-                                        message.confined,
-                                        message.raw.len(),
-                                    ),
-                                );
                                 if let Some(cursor) = message.normalized {
-                                    let cursor = cursor_images.resolve(message.cursor_id, cursor);
                                     eprintln!(
                                         "NVST cursor dispatch: source={label} type={} id={} bytes={} raw={}",
                                         cursor[0],

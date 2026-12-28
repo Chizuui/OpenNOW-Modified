@@ -77,7 +77,6 @@ public:
         qsizetype imageLength = 0;
         std::optional<QPoint> normalizedPosition;
         qreal scale = 1.0;
-        std::optional<bool> confined;
     };
 
     explicit StreamVideoItem(QQuickItem *parent = nullptr);
@@ -284,11 +283,8 @@ private:
     bool m_remoteCursorKnown = false;
     bool m_serverCursorComposited = true;
     bool m_remoteCursorVisible = false;
-    // The game keeps the pointer in its window. Only NVST reports it; without a report it stays in.
-    bool m_remoteCursorConfined = true;
     QCursor m_remoteCursor;
     std::optional<bool> m_pendingRelativeMouse;
-    // The player's own choice, until the game shows or hides its cursor.
     std::optional<bool> m_manualRelativeMouse;
 };
 

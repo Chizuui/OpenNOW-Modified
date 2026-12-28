@@ -45,7 +45,7 @@ on   08 03 01 00 01
 ```
 
 Activation sends **on**. OpenNOW requests **off** after the first cursor notification,
-including native bitmap notifications. If the host
+including native bitmap notifications whose pixel layout is not decoded. If the host
 publishes no cursor notification, a three-second watchdog requests **off** instead.
 Tracking stays enabled so notifications keep arriving. Startup capture/tracking retries
 are limited to eight attempts including activation, paced at 250 ms; disabling uses a
@@ -62,20 +62,22 @@ budgets and emits `true` again.
 Composition output retains one pending latest state per session and retries a full
 bounded event queue without blocking media or input. `startId` identifies the accepted
 start command so Qt can reject callbacks from a previous session. Native bitmap
-notifications must contain at least their six-byte header; dedicated cursor-channel
+notifications must contain at least their eight-byte header; dedicated cursor-channel
 messages must have a supported normalized type and complete MIME/image/optional-position
 framing before they can trigger handoff or be forwarded as a shape.
 
-Composition is independent of cursor shape, visibility, and relative-input mode. A native
-bitmap is a visible cursor, so it ends relative input as any system cursor but ID 0 does
-(see "Inbound cursor examples"). When local
+Composition is independent of cursor shape, visibility, and relative-input mode. Native
+bitmap notifications change composition only: they do not synthesize a system cursor,
+unhide a previously hidden cursor, or change its mode. Existing cursor callbacks retain
+their wire format and the predefined system cursor ID 0 hidden/relative rule. When local
 composition starts without a known shape, Qt may use its Arrow fallback without replacing
-known hidden/relative state.
+known hidden/relative state. No cursor ABI change is required.
 
 The composition/visibility split and three-second silent-host fallback follow
 OpenNOW-Mac revision `666bd4a3391e13b074b37eecfd61d568e9231d34`
 (`NativeWebRTCStreamViewCursorVisibility.swift`, `NvstBifrostFreeCursorWatchdog.swift`,
-and `NvstRemoteCursor.swift`). OpenNOW retains its existing system-ID mode mapping.
+and `NvstRemoteCursor.swift`). OpenNOW retains its existing system-ID mode mapping;
+the reference does not provide a verified native bitmap pixel layout.
 
 Qt hides its local stream cursor only while input capture is active and either the
 server is compositing or relative input is active; manual unlock retains its local
@@ -268,23 +270,7 @@ visible id 1     0f 01 09 00 01 00 00 00 0c 80 16 80 01
 id 0 lock-style  0f 01 04 00 00 00 00 00
 ```
 
-Normalized extract for id 1 is `00 01 00 00 00 00 00 0c 80 16 80 00 00 01`: position, scale (0 is
-unknown), confinement. OpenNOW treats type 0 and cursor id 0 as hidden relative.
-
-The byte after the position says whether the game confines the pointer to its window (1) or not (0).
-It is not visibility. An unconfined, visible cursor may leave the OpenNOW window on Windows.
-
-Server `0x0110` bitmap cursor. Tests in `extracts_bitmap_cursors_from_server_control`.
-
-```
-u32 id | u16 image length | u16 unused | u16 hotspot x | u16 hotspot y | BMP file | placement
-u32 id | u16 0 | placement
-placement: u16 x | u16 y | u8 confined | u16 display scale in percent
-```
-
-The short form reuses the picture sent earlier with that id (`CursorImages`). The layout comes from
-static analysis of `Bifrost2.dll` (`ServerControl`) and `Geronimo.dll` (`SDLCursorManager`), which
-locks the pointer only for a system cursor with id 0. No capture of `0x0110` has confirmed it yet.
+Normalized extract for id 1 is `00 01 00 00 00 00 00 0c 80 16 80`. OpenNOW treats type 0 and cursor id 0 as hidden relative.
 
 Cursor extraction walks the little-endian command code and payload length at each
 command boundary, as the Mac reference's `NvstControlCommand.parse` does. It skips

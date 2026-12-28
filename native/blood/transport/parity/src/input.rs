@@ -77,7 +77,7 @@ fn server_bytes(bytes: &[u8], out: &mut String) {
     write!(out, " version={:?} cursor={}", input_protocol_version(bytes), valid_cursor_channel_message(bytes)).unwrap();
     for m in server_cursor_messages(bytes) {
         write!(
-            out, " c{}@{}:{} {:?} {:?} {:?} {}", m.command, m.offset, hex(&m.raw), m.cursor_id, m.position, m.confined,
+            out, " c{}@{}:{} {:?} {:?} {:?} {}", m.command, m.offset, hex(&m.raw), m.cursor_id, m.position, m.visible,
             m.normalized.map_or("-".to_owned(), |update| hex(&update))
         )
         .unwrap();
