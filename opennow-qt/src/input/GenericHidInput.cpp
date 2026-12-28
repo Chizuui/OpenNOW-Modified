@@ -20,6 +20,7 @@
 #endif
 #ifdef Q_OS_WIN
 #include <windows.h>
+#include <cfgmgr32.h>
 #include <setupapi.h>
 #include <initguid.h>
 #include <devpkey.h>
@@ -170,6 +171,22 @@ DeviceIdentity deviceIdentity(const GenericHidBackend::Device &device)
     return {};
 }
 
+#ifdef Q_OS_WIN
+/// The paths of the HID devices that are plugged in, or nothing if Windows will not say.
+QList<wchar_t> hidInterfacePaths()
+{
+    GUID hidGuid{};
+    HidD_GetHidGuid(&hidGuid);
+    ULONG length = 0;
+    if (CM_Get_Device_Interface_List_SizeW(&length, &hidGuid, nullptr,
+            CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS || length == 0) return {};
+    QList<wchar_t> paths(length);
+    if (CM_Get_Device_Interface_ListW(&hidGuid, nullptr, paths.data(), length,
+            CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS) return {};
+    return paths;
+}
+#endif
+
 class SdlHidBackend final : public GenericHidBackend
 {
     struct OpenHandle {
@@ -188,26 +205,41 @@ public:
     void shutdown() override { SDL_hid_exit(); }
     QList<Device> enumerate() override
     {
+#ifdef Q_OS_WIN
+        // Listing opens every HID device, keyboards and mice included. While Windows reports the same
+        // set and none of it is ours, there is nothing to look for. The first scans always run, for a
+        // device that is not ready the moment it arrives.
+        auto paths = hidInterfacePaths();
+        const bool same = !paths.isEmpty() && paths == m_paths;
+        m_emptyScans = same ? m_emptyScans : 0;
+        if (m_emptyScans >= 10) return {};
+        m_paths = std::move(paths);
+#endif
         QList<Device> devices;
-        for (const auto [vendor, product] : allowlist) {
-            auto *head = SDL_hid_enumerate(vendor, product);
-            for (auto *entry = head; entry; entry = entry->next) {
-                Device device;
-                device.path = entry->path;
-                device.vendor = entry->vendor_id;
-                device.product = entry->product_id;
-                device.revision = entry->release_number;
-                device.interfaceNumber = entry->interface_number;
-                device.usagePage = entry->usage_page;
-                device.usage = entry->usage;
-                if (entry->serial_number) device.serial = QString::fromWCharArray(entry->serial_number);
-                const auto identity = deviceIdentity(device);
-                device.physicalKey = identity.physicalKey;
-                device.instanceKey = identity.instanceKey;
-                devices.append(device);
-            }
-            SDL_hid_free_enumeration(head);
+        // One listing for all of them: SDL opens every HID device per call, whatever the filter.
+        auto *head = SDL_hid_enumerate(0, 0);
+        for (auto *entry = head; entry; entry = entry->next) {
+            if (std::find(allowlist.begin(), allowlist.end(),
+                          std::pair<quint16, quint16>{entry->vendor_id, entry->product_id}) == allowlist.end())
+                continue;
+            Device device;
+            device.path = entry->path;
+            device.vendor = entry->vendor_id;
+            device.product = entry->product_id;
+            device.revision = entry->release_number;
+            device.interfaceNumber = entry->interface_number;
+            device.usagePage = entry->usage_page;
+            device.usage = entry->usage;
+            if (entry->serial_number) device.serial = QString::fromWCharArray(entry->serial_number);
+            const auto identity = deviceIdentity(device);
+            device.physicalKey = identity.physicalKey;
+            device.instanceKey = identity.instanceKey;
+            devices.append(device);
         }
+        SDL_hid_free_enumeration(head);
+#ifdef Q_OS_WIN
+        m_emptyScans = devices.isEmpty() ? m_emptyScans + 1 : 0;
+#endif
         return devices;
     }
     Handle open(const Device &device) override
@@ -313,6 +345,12 @@ public:
         default: return -1;
         }
     }
+
+#ifdef Q_OS_WIN
+private:
+    QList<wchar_t> m_paths;
+    int m_emptyScans = 0;
+#endif
 };
 
 struct Collection {
