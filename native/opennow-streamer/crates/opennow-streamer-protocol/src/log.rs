@@ -112,9 +112,14 @@ fn write_line(level: &str, area: &str, message: &str) {
         .collect();
     let line = format!("{} {level} {area} {flat}\n", now_ms());
     if state.bytes + line.len() as u64 > MAX_LOG_BYTES {
-        // Keep the append handle valid on Windows, including other existing writers.
+        // Keep the append handle valid on Windows, including other existing writers. Windows
+        // refuses to truncate through an append-only handle, so that needs one of its own.
         if std::fs::copy(&state.path, format!("{}.previous", state.path)).is_ok()
-            && state.file.set_len(0).is_ok()
+            && OpenOptions::new()
+                .write(true)
+                .open(&state.path)
+                .and_then(|file| file.set_len(0))
+                .is_ok()
         {
             state.bytes = 0;
         } else {
@@ -615,7 +620,8 @@ mod tests {
             stage.complete();
         }
         let body = std::fs::read_to_string(&path).unwrap();
-        assert!(body.len() as u64 <= MAX_LOG_BYTES);
+        // Short lines still fit a full log, so only the size shows that it was emptied.
+        assert!((body.len() as u64) < MAX_LOG_BYTES / 2, "{}", body.len());
         assert!(Path::new(&format!("{path}.previous")).exists());
         assert!(body.contains("test.incomplete incomplete elapsed_ms="));
         assert!(body.contains("test.complete complete elapsed_ms="));
