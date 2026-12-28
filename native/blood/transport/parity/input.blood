@@ -50,7 +50,7 @@ priv fn server_bytes(bytes: [u8], mut out: str) {
     for m in transport.server_cursor_messages(bytes) {
         out.push(" c${m.command}@${m.start}:${hex(bytes[m.start..m.end])} ${opt(m.cursor_id)}")
         if m.position is .Some(position) { out.push(" Some((${position.0}, ${position.1}))") } else { out.push(" None") }
-        out.push(" ${opt(m.visible)} ")
+        out.push(" ${opt(m.confined)} ")
         if m.normalized is .Some(update) { out.push(hex(update)) } else { out.push("-") }
     }
     for output in transport.sony_outputs(bytes) { out.push(" s${output.low_id}:${hex(bytes[output.start..output.end])}") }

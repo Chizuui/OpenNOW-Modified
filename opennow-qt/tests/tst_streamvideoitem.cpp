@@ -761,7 +761,7 @@ private slots:
         QVERIFY(!item.m_guiStallProbe.isActive());
     }
 
-    void manualPointerLockOutranksServerCursorMessages()
+    void manualPointerLockLastsUntilTheServerCursorChangesMode()
     {
         StreamVideoItem item(std::make_unique<MacPointerCapture>(), false, nullptr);
         const auto hidden = QByteArray::fromHex("0000");
@@ -770,15 +770,17 @@ private slots:
         QVERIFY(item.relativeMouse());
         item.togglePointerLock();
         QVERIFY(!item.relativeMouse());
-        item.applyRemoteCursor(visible);
-        item.applyRemoteCursor(hidden);
-        QVERIFY(!item.relativeMouse());
         item.releaseInput();
         item.applyRemoteCursor(hidden);
         QVERIFY(!item.relativeMouse());
-        item.togglePointerLock();
+        item.applyRemoteCursor(visible);
+        QVERIFY(!item.relativeMouse());
+        item.applyRemoteCursor(hidden);
         QVERIFY(item.relativeMouse());
         item.applyRemoteCursor(visible);
+        item.togglePointerLock();
+        QVERIFY(item.relativeMouse());
+        item.applyRemoteCursor(QByteArray::fromHex("0002"));
         QVERIFY(item.relativeMouse());
         item.setVisible(false);
         QVERIFY(!item.m_manualRelativeMouse.has_value());
@@ -800,8 +802,10 @@ private slots:
         QVERIFY(item.m_pressedKeys.isEmpty());
         QVERIFY(item.m_pressedMouseButtons.isEmpty());
         QVERIFY(!item.m_pendingRelativeMouse.has_value());
-        item.applyRemoteCursor(QByteArray::fromHex("0000"));
+        item.applyRemoteCursor(QByteArray::fromHex("0002"));
         QVERIFY(!item.relativeMouse());
+        item.applyRemoteCursor(QByteArray::fromHex("0000"));
+        QVERIFY(item.relativeMouse());
     }
 
     void macAbsoluteCursorStaysVisibleWithoutNativeLock_data()
@@ -4484,6 +4488,37 @@ private slots:
         QCOMPARE(item.cursor().shape(), Qt::IBeamCursor);
         QVERIFY(item.m_pressedMouseButtons.isEmpty());
         QVERIFY(!item.m_pendingRelativeMouse.has_value());
+    }
+
+    void nativeBitmapCursorUnlocksThePointerAndKeepsItsTransparency()
+    {
+        // A 1x2 32-bit BI_RGB file, bottom row first: half-transparent blue, then clear.
+        const auto bmp = QByteArray::fromHex(
+            "424d3e000000000000003600000028000000010000000200000001002000000000000800000000000000"
+            "000000000000000000000000" "ff000080" "00000000");
+        const auto encoded = bmp.toBase64();
+        auto message = QByteArray::fromHex("0101000100");
+        message.append(static_cast<char>(encoded.size()));
+        message.append('\0');
+        message.append(encoded);
+        message.append(QByteArray::fromHex("00800080640000"));
+
+        StreamVideoItem item(std::make_unique<MacPointerCapture>(), false, nullptr);
+        item.applyRemoteCursor(QByteArray::fromHex("0000"));
+        QVERIFY(item.relativeMouse());
+        QVERIFY(item.m_remoteCursorConfined);
+        item.applyRemoteCursor(message);
+        QVERIFY(!item.relativeMouse());
+        QVERIFY(!item.m_remoteCursorConfined);
+        QCOMPARE(item.m_remoteCursor.shape(), Qt::BitmapCursor);
+        QCOMPARE(item.m_remoteCursor.hotSpot(), QPoint(0, 1));
+        const auto image = item.m_remoteCursor.pixmap().toImage();
+        QCOMPARE(image.size(), QSize(1, 2));
+        QCOMPARE(qAlpha(image.pixel(0, 0)), 0);
+        QCOMPARE(image.pixelColor(0, 1), QColor(0, 0, 255, 128));
+        item.applyRemoteCursor(QByteArray::fromHex("0000000000000000800080000001"));
+        QVERIFY(item.relativeMouse());
+        QVERIFY(item.m_remoteCursorConfined);
     }
 
     void deferredBitmapCursorRetainsItsShapeAndHotspot()

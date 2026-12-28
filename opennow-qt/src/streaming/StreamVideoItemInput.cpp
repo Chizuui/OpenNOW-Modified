@@ -17,6 +17,8 @@
 #include <QWheelEvent>
 #include <private/qquickwindow_p.h>
 
+#include <SDL3/SDL_surface.h>
+
 #include <algorithm>
 #include <cmath>
 #include <utility>
@@ -921,6 +923,7 @@ StreamVideoItem::RemoteCursorMetadata StreamVideoItem::remoteCursorMetadata(
             | (static_cast<quint16>(static_cast<quint8>(bytes[scaleOffset + 1])) << 8));
         if (scalePercent > 0) result.scale = scalePercent / 100.0;
     }
+    if (scaleOffset + 2 < bytes.size()) result.confined = bytes[scaleOffset + 2] != 0;
     return result;
 }
 
@@ -1075,7 +1078,8 @@ QRect StreamVideoItem::cursorConfinementRect(const QRect &viewport, bool rawRela
 void StreamVideoItem::updateCursorConfinement()
 {
 #if defined(Q_OS_WIN)
-    if (!m_captureActive || !window() || !window()->isActive()) {
+    if (!m_captureActive || !window() || !window()->isActive()
+        || (!m_relativeMouse && !m_remoteCursorConfined)) {
         releaseCursorConfinement();
         return;
     }
@@ -1188,6 +1192,7 @@ void StreamVideoItem::resetRemoteCursor()
 {
     m_remoteCursorKnown = false;
     m_remoteCursorVisible = false;
+    m_remoteCursorConfined = true;
     m_serverCursorComposited = s_nativeRuntime ? s_nativeRuntime->serverCursorComposited() : true;
     m_remoteCursor = QCursor();
     setRelativeMouse(m_usesMacPointerCapture ? macRelativeMouseForRemoteCursor()
@@ -1232,6 +1237,22 @@ void StreamVideoItem::togglePointerLock()
     syncCaptureState();
 }
 
+// NVST sends BMP files. Qt drops the transparency of plain 32-bit ones; SDL, which the official
+// client uses, keeps it.
+static QImage remoteCursorImage(const QByteArray &file)
+{
+    if (!file.startsWith("BM")) return QImage::fromData(file);
+    auto *source = SDL_LoadBMP_IO(SDL_IOFromConstMem(file.constData(), static_cast<size_t>(file.size())), true);
+    auto *surface = source ? SDL_ConvertSurface(source, SDL_PIXELFORMAT_ARGB8888) : nullptr;
+    QImage image;
+    if (surface)
+        image = QImage(static_cast<const uchar *>(surface->pixels), surface->w, surface->h, surface->pitch,
+                       QImage::Format_ARGB32).copy();
+    SDL_DestroySurface(surface);
+    SDL_DestroySurface(source);
+    return image;
+}
+
 void StreamVideoItem::applyRemoteCursor(const QByteArray &bytes)
 {
     if (bytes.size() < 2) return;
@@ -1241,10 +1262,14 @@ void StreamVideoItem::applyRemoteCursor(const QByteArray &bytes)
     const auto hidden = messageType == 0 && cursorId == 0;
     const auto reposition = !m_remoteCursorKnown || !m_remoteCursorVisible;
     const auto metadata = remoteCursorMetadata(bytes);
+    // A menu opened or the camera took over: follow the game again.
+    if (m_remoteCursorKnown && m_remoteCursorVisible == hidden) m_manualRelativeMouse.reset();
     m_remoteCursorKnown = true;
     m_remoteCursorVisible = !hidden;
+    m_remoteCursorConfined = metadata.confined.value_or(m_remoteCursorConfined);
     setRelativeMouse(m_usesMacPointerCapture ? macRelativeMouseForRemoteCursor()
                                            : m_manualRelativeMouse.value_or(hidden));
+    updateCursorConfinement();
     updateLocalCursor();
     if (hidden) return;
 
@@ -1259,10 +1284,9 @@ void StreamVideoItem::applyRemoteCursor(const QByteArray &bytes)
     }
 
     if (messageType == 1 && metadata.imageOffset >= 0 && metadata.imageLength > 0) {
-        QPixmap pixmap;
-        const auto image = QByteArray::fromBase64(
-            bytes.mid(metadata.imageOffset, metadata.imageLength));
-        if (pixmap.loadFromData(image) && pixmap.width() <= 256 && pixmap.height() <= 256) {
+        auto pixmap = QPixmap::fromImage(remoteCursorImage(QByteArray::fromBase64(
+            bytes.mid(metadata.imageOffset, metadata.imageLength))));
+        if (!pixmap.isNull() && pixmap.width() <= 256 && pixmap.height() <= 256) {
             const auto scaledSize = QSize(
                 std::clamp(qRound(pixmap.width() / metadata.scale), 1, 256),
                 std::clamp(qRound(pixmap.height() / metadata.scale), 1, 256));

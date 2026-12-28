@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 const RETRY_INTERVAL: Duration = Duration::from_millis(250);
@@ -17,6 +18,38 @@ pub(crate) fn valid_cursor_channel_message(bytes: &[u8]) -> bool {
     bytes.len() >= image_end
         && matches!(bytes.len() - image_end, 0 | 4 | 6)
         && (bytes[0] != 0 || (bytes[4] == 0 && image_length == 0))
+}
+
+/// The bitmap cursors of this session. The server sends a picture once and then only its ID.
+#[derive(Debug, Default)]
+pub(crate) struct CursorImages(HashMap<u32, (Vec<u8>, [u8; 2])>);
+
+impl CursorImages {
+    /// Keeps the picture of a platform cursor message, or puts back the one that belongs to `id`.
+    pub(crate) fn resolve(&mut self, id: Option<u32>, mut message: Vec<u8>) -> Vec<u8> {
+        const HEADER: usize = 7;
+        let Some(id) = id.filter(|_| message[0] == 1) else {
+            return message;
+        };
+        let image_end = HEADER + usize::from(u16::from_le_bytes([message[5], message[6]]));
+        let scale = image_end + 4..image_end + 6;
+        if image_end > HEADER {
+            let known = message
+                .get(scale)
+                .map_or([0; 2], |scale| [scale[0], scale[1]]);
+            // ponytail: starts over instead of evicting; no game is known to have this many.
+            if self.0.len() >= 1024 {
+                self.0.clear();
+            }
+            self.0.insert(id, (message[..image_end].to_vec(), known));
+        } else if let Some((image, known)) = self.0.get(&id) {
+            if let Some(scale) = message.get_mut(scale) {
+                scale.copy_from_slice(known);
+            }
+            message.splice(..HEADER, image.iter().copied());
+        }
+        message
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,7 +186,7 @@ mod tests {
         let now = Instant::now();
         let mut capture = NvstCursorCapture::default();
         capture.activate(now);
-        for length in 0..8_u8 {
+        for length in 0..6_u8 {
             let mut bytes = vec![0x10, 0x01, length, 0];
             bytes.resize(4 + usize::from(length), 0);
             assert!(crate::nvst_input::server_cursor_messages(&bytes).is_empty());
@@ -181,17 +214,32 @@ mod tests {
     }
 
     #[test]
-    fn bitmap_notification_hands_off_without_synthesizing_shape_or_mode() {
+    fn a_known_bitmap_cursor_gets_its_picture_and_scale_back() {
+        let mut images = CursorImages::default();
+        let picture = vec![1, 1, 3, 5, 0, 2, 0, b'Q', b'k', 1, 0, 2, 0, 125, 0, 1];
+        assert_eq!(images.resolve(Some(7), picture.clone()), picture);
+        let known = vec![1, 1, 0, 0, 0, 0, 0, 9, 0, 8, 0, 0, 0, 0];
+        assert_eq!(
+            images.resolve(Some(7), known.clone()),
+            [1, 1, 3, 5, 0, 2, 0, b'Q', b'k', 9, 0, 8, 0, 125, 0, 0]
+        );
+        assert_eq!(images.resolve(Some(8), known.clone()), known);
+        let hidden = vec![0; 7];
+        assert_eq!(images.resolve(Some(7), hidden.clone()), hidden);
+    }
+
+    #[test]
+    fn bitmap_notification_hands_off_as_a_visible_cursor() {
         let now = Instant::now();
         let mut capture = NvstCursorCapture::default();
         capture.activate(now);
         let messages = crate::nvst_input::server_cursor_messages(&[
-            0x10, 0x01, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef, 0, 0, 0, 0,
+            0x10, 0x01, 0x06, 0x00, 0xde, 0xad, 0xbe, 0xef, 0, 0,
         ]);
         assert_eq!(messages.len(), 1);
         for message in messages {
-            assert_eq!(message.normalized, None);
-            assert_eq!(message.visible, None);
+            assert_eq!(message.normalized, Some(vec![1, 1, 0, 0, 0, 0, 0]));
+            assert_eq!(message.confined, None);
             capture.notify(now);
         }
         assert!(capture.update(now, |command| {

@@ -2,6 +2,8 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use str0m::Rtc;
 use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 
@@ -480,8 +482,91 @@ pub(crate) struct NvstServerCursorMessage {
     pub(crate) raw: Vec<u8>,
     pub(crate) cursor_id: Option<u32>,
     pub(crate) position: Option<(u16, u16)>,
-    pub(crate) visible: Option<bool>,
+    /// Whether the game keeps the pointer inside its window.
+    pub(crate) confined: Option<bool>,
     pub(crate) normalized: Option<Vec<u8>>,
+}
+
+/// What follows a cursor's shape: x, y (each optional as a pair), then whether the game confines
+/// the pointer, then the remote display scale in percent.
+#[derive(Debug, Clone, Copy, Default)]
+struct CursorPlacement {
+    position: Option<(u16, u16)>,
+    confined: Option<bool>,
+    scale_percent: u16,
+}
+
+impl CursorPlacement {
+    fn read(mut bytes: &[u8]) -> Self {
+        let mut placement = Self::default();
+        if let Some(&[x0, x1, y0, y1]) = bytes.first_chunk::<4>() {
+            placement.position = Some((u16::from_le_bytes([x0, x1]), u16::from_le_bytes([y0, y1])));
+            bytes = &bytes[4..];
+        }
+        if let Some((&confined, rest)) = bytes.split_first() {
+            placement.confined = (confined <= 1).then_some(confined == 1);
+            if let Some(&scale) = rest.first_chunk::<2>() {
+                placement.scale_percent = u16::from_le_bytes(scale);
+            }
+        }
+        placement
+    }
+
+    /// Position, scale (0 when unknown) and, when known, confinement. The platform format cannot
+    /// carry the last two without a position.
+    fn append_to(self, normalized: &mut Vec<u8>) {
+        let Some((x, y)) = self.position else { return };
+        normalized.extend_from_slice(&x.to_le_bytes());
+        normalized.extend_from_slice(&y.to_le_bytes());
+        normalized.extend_from_slice(&self.scale_percent.to_le_bytes());
+        if let Some(confined) = self.confined {
+            normalized.push(u8::from(confined));
+        }
+    }
+}
+
+/// `0x0110`: ID (u32), image length (u16), then, only with an image, two unused bytes, hotspot x/y
+/// (u16 each) and a BMP file; then the placement. No image means "the one sent before with this
+/// ID", which [`crate::nvst_cursor::CursorImages`] puts back.
+fn bitmap_cursor_message(
+    payload: &[u8],
+    offset: usize,
+    raw: &[u8],
+) -> Option<NvstServerCursorMessage> {
+    let cursor_id = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    let image_length = usize::from(u16::from_le_bytes([payload[4], payload[5]]));
+    let (hotspot, image, rest) = if image_length == 0 {
+        ([0, 0], &[][..], &payload[6..])
+    } else {
+        let body = payload.get(12..)?;
+        let (image, rest) = body.split_at(image_length.min(body.len()));
+        let hotspot = [8, 10].map(|at| {
+            u8::try_from(u16::from_le_bytes([payload[at], payload[at + 1]])).unwrap_or(u8::MAX)
+        });
+        (hotspot, image, rest)
+    };
+    let mut encoded = BASE64.encode(image);
+    // ponytail: the platform format holds 64 KiB of base64, so a picture over 48 KiB (about
+    // 110x110) shows as an arrow. Widen that length field if a game needs more.
+    let length = u16::try_from(encoded.len()).unwrap_or_else(|_| {
+        encoded.clear();
+        0
+    });
+    // The ID here only picks the fallback shape: an arrow. Type 1 is always a visible cursor.
+    let mut normalized = vec![1, 1, hotspot[0], hotspot[1], 0];
+    normalized.extend_from_slice(&length.to_le_bytes());
+    normalized.extend_from_slice(encoded.as_bytes());
+    let placement = CursorPlacement::read(rest);
+    placement.append_to(&mut normalized);
+    Some(NvstServerCursorMessage {
+        command: COMMAND_BITMAP_CURSOR,
+        offset,
+        raw: raw.to_vec(),
+        cursor_id: Some(cursor_id),
+        position: placement.position,
+        confined: placement.confined,
+        normalized: Some(normalized),
+    })
 }
 
 pub(crate) fn server_cursor_messages(bytes: &[u8]) -> Vec<NvstServerCursorMessage> {
@@ -502,25 +587,16 @@ pub(crate) fn server_cursor_messages(bytes: &[u8]) -> Vec<NvstServerCursorMessag
             COMMAND_SYSTEM_CURSOR if payload.len() >= 4 => {
                 let cursor_id =
                     u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-                let position = (payload.len() >= 8).then(|| {
-                    (
-                        u16::from_le_bytes([payload[4], payload[5]]),
-                        u16::from_le_bytes([payload[6], payload[7]]),
-                    )
-                });
-                let visible = payload.get(8).map(|value| *value != 0);
+                let placement = CursorPlacement::read(&payload[4..]);
                 let normalized = u8::try_from(cursor_id).ok().map(|cursor_id| {
                     // Platform cursor wire shape:
-                    // type, id, hotspot x/y, empty MIME/image, optional x/y.
+                    // type, id, hotspot x/y, empty MIME/image, optional placement.
                     //
-                    // The optional byte after x/y is cursor visibility metadata,
-                    // not the relative-mouse sentinel. Geronimo preserves the
-                    // cursor ID verbatim; predefined ID 0 is what selects locked
-                    // input in the official SDL cursor manager.
+                    // Geronimo preserves the cursor ID verbatim; predefined ID 0
+                    // is what selects locked input in the official SDL cursor
+                    // manager.
                     let mut normalized = vec![0, cursor_id, 0, 0, 0, 0, 0];
-                    if payload.len() >= 8 {
-                        normalized.extend_from_slice(&payload[4..8]);
-                    }
+                    placement.append_to(&mut normalized);
                     normalized
                 });
                 updates.push(NvstServerCursorMessage {
@@ -528,24 +604,17 @@ pub(crate) fn server_cursor_messages(bytes: &[u8]) -> Vec<NvstServerCursorMessag
                     offset,
                     raw: bytes[offset..payload_end].to_vec(),
                     cursor_id: Some(cursor_id),
-                    position,
-                    visible,
+                    position: placement.position,
+                    confined: placement.confined,
                     normalized,
                 });
             }
-            COMMAND_BITMAP_CURSOR if payload.len() >= 8 => {
-                // Bitmap cursor payloads have a distinct native pixel layout.
-                // Keep detecting them explicitly so they cannot be mistaken for
-                // input/control commands while raw bitmap support is added.
-                updates.push(NvstServerCursorMessage {
-                    command: code,
-                    offset,
-                    raw: bytes[offset..payload_end].to_vec(),
-                    cursor_id: None,
-                    position: None,
-                    visible: None,
-                    normalized: None,
-                });
+            COMMAND_BITMAP_CURSOR if payload.len() >= 6 => {
+                if let Some(message) =
+                    bitmap_cursor_message(payload, offset, &bytes[offset..payload_end])
+                {
+                    updates.push(message);
+                }
             }
             _ => {}
         }
@@ -1858,19 +1927,22 @@ mod tests {
         let visible = hex("0f010900010000000c80168001");
         assert_eq!(
             server_cursor_updates(&visible),
-            vec![hex("000100000000000c801680")]
+            vec![hex("000100000000000c801680000001")]
         );
 
         let mut concatenated = visible;
         concatenated.extend_from_slice(&hex("0f0109000c0000000000000000"));
         assert_eq!(
             server_cursor_updates(&concatenated),
-            vec![hex("000100000000000c801680"), hex("000c000000000000000000")]
+            vec![
+                hex("000100000000000c801680000001"),
+                hex("000c000000000000000000000000")
+            ]
         );
 
         assert_eq!(
             server_cursor_updates(&hex("0f010800010000000c801680")),
-            vec![hex("000100000000000c801680")]
+            vec![hex("000100000000000c8016800000")]
         );
         assert_eq!(
             server_cursor_updates(&hex("0f01040000000000")),
@@ -1878,6 +1950,34 @@ mod tests {
         );
         assert!(server_cursor_updates(&hex("0f010400010000")).is_empty());
         assert!(server_cursor_updates(&hex("0a0102007b7d")).is_empty());
+    }
+
+    #[test]
+    fn extracts_bitmap_cursors_from_server_control() {
+        // ID 7, four image bytes, hotspot (3, 5), position, confined, 125%.
+        let image = hex("10011700070000000400000003000500424d01020c801680017d00");
+        assert_eq!(
+            server_cursor_updates(&image),
+            vec![
+                [
+                    hex("01010305000800"),
+                    b"Qk0BAg==".to_vec(),
+                    hex("0c8016807d0001")
+                ]
+                .concat()
+            ]
+        );
+        // Only the ID: the client already has the picture.
+        let known = hex("10010b000700000000000c80168000");
+        let messages = server_cursor_messages(&known);
+        assert_eq!(messages[0].cursor_id, Some(7));
+        assert_eq!(messages[0].confined, Some(false));
+        assert_eq!(
+            messages[0].normalized,
+            Some(hex("010100000000000c801680000000"))
+        );
+        // An image without room for its hotspot is corrupt.
+        assert!(server_cursor_updates(&hex("100108000700000004000000")).is_empty());
     }
 
     #[test]
@@ -1964,7 +2064,7 @@ mod tests {
 
     #[test]
     fn short_cursor_payloads_do_not_consume_following_commands() {
-        for (code, minimum_length) in [(COMMAND_SYSTEM_CURSOR, 4), (COMMAND_BITMAP_CURSOR, 8)] {
+        for (code, minimum_length) in [(COMMAND_SYSTEM_CURSOR, 4), (COMMAND_BITMAP_CURSOR, 6)] {
             for length in 0..minimum_length {
                 let mut bytes = control_command(code, &vec![0x0f; length]);
                 let visible_offset = bytes.len();

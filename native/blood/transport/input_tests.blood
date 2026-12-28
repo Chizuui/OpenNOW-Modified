@@ -174,9 +174,9 @@ priv fn normalized_cursors(bytes: [u8]) -> Vec<Vec<u8>> {
 
 test "extracts system cursor notifications from server control" {
     let visible = hex("0f010900010000000c80168001")
-    assert normalized_cursors(visible) == [hex("000100000000000c801680")]
-    assert normalized_cursors(hex("0f010900010000000c801680010f0109000c0000000000000000")) == [hex("000100000000000c801680"), hex("000c000000000000000000")]
-    assert normalized_cursors(hex("0f010800010000000c801680")) == [hex("000100000000000c801680")]
+    assert normalized_cursors(visible) == [hex("000100000000000c801680000001")]
+    assert normalized_cursors(hex("0f010900010000000c801680010f0109000c0000000000000000")) == [hex("000100000000000c801680000001"), hex("000c000000000000000000000000")]
+    assert normalized_cursors(hex("0f010800010000000c801680")) == [hex("000100000000000c8016800000")]
     assert normalized_cursors(hex("0f01040000000000")) == [hex("00000000000000")]
     assert normalized_cursors(hex("0f010400010000")).is_empty()
     assert normalized_cursors(hex("0a0102007b7d")).is_empty()
