@@ -38,6 +38,7 @@ const AUTO_AV1_MAX_PIXELS: u64 = 5120 * 2880
 
 /// Whether Auto may pick AV1 for this mode on these backends.
 priv fn auto_av1_eligible(settings: core_app.json.Value, capabilities: core_app.json.Value, hdr: bool) -> bool {
+    if settings.index("av1Refused").is_true() { return false }
     if core_gfn.frame_rate.snap_frame_rate(settings.index("fps").as_i64() ?? 60) > 120 { return false }
     if settings.get("resolution").is_some() {
         let .Some(pixels) = requested_resolution_pixels(settings) else { return false }

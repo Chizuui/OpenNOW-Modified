@@ -199,8 +199,17 @@ priv fn missing_credentials(message: str) -> NvstRtspError { NvstRtspError.new("
 
 priv fn is_on(sdp: str, name: str) -> bool { (sdp_attribute(sdp, name) ?? "") == "1" }
 
+/// Core's `codecFallback` when AV1 was selected and the seat lists other codecs only. The official
+/// client also skips an unlisted codec before ANNOUNCE. A seat that lists nothing keeps AV1, and
+/// `ensure_play_ok` still reports its refusal.
+priv fn unoffered_av1_fallback(context: protocol.SessionContext, formats: Vec<u8>) -> Option<str> {
+    if negotiated_codec(engine.accepted_profile(context), context.settings) != "AV1" || formats.len() == 0 { return .None }
+    for format in formats { if format > 120 { return .None } }
+    engine.json.str_at(context.settings, "codecFallback")
+}
+
 priv fn negotiate_handoff(
-    mut client: RtspClient, context: protocol.SessionContext, local: LocalBundle, target: str, common: Vec<(str, str)>,
+    mut client: RtspClient, asked: protocol.SessionContext, local: LocalBundle, target: str, common: Vec<(str, str)>,
     route: (std.sys.SocketAddr, str) -> Result<MediaRoute, NvstRtspError> from { route },
 ) -> Negotiated needs { Online } fails { NvstRtspError } {
     let notes = Notes.new()
@@ -212,7 +221,13 @@ priv fn negotiate_handoff(
     let describe = client.request("DESCRIBE", target, describe_headers, "")?
     noted(try ensure_rtsp_ok("DESCRIBE", describe, mut notes), mut notes)?
     let offer = describe.body.clone()
-    protocol.log.log_line("INFO", "rtsps", "describe-shape ${describe_media_shape(offer)}")
+    let formats = offered_codec_formats(offer)
+    protocol.log.log_line("INFO", "rtsps", "describe-shape ${describe_media_shape(offer)} codec_formats=$formats")
+    let context = asked.clone()
+    if unoffered_av1_fallback(asked, formats) is .Some(fallback) {
+        protocol.log.log_line("WARN", "rtsps", "codec AV1 is not offered by the seat; using $fallback")
+        context.settings = engine.json.with_member(asked.settings.clone(), "codec", engine.json.text(fallback))
+    }
     let stream = engine.media_stream_config(context)
     let announced = announce_stream(context, stream)
     protocol.log.log_line("INFO", "nvst-color", "color=${stream.color_quality.protocol_name()} hdr=${stream.hdr} announce=${quoted_list(announce_color_lines(announced))}")
@@ -404,7 +419,7 @@ priv fn PreparedNvstRtspSession.play(mut p: PreparedNvstRtspSession) needs { Onl
     if !p.disable_play {
         let answer = p.client.request("PLAY", p.target, p.session_headers(), "")?
         let notes = Notes.new()
-        noted(try ensure_rtsp_ok("PLAY", answer, mut notes), mut notes)?
+        noted(try ensure_play_ok(answer, p.media_config.codec, mut notes), mut notes)?
     }
     p.check_startup()?
 }

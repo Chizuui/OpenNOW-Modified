@@ -1370,7 +1370,7 @@ private slots:
             var streamStopRequestId = 'cloud-stop', streamerStopRequestId = '', streamerStartRequestId = '';
             var streamerPrepareRequestId = '', sessionClaimRequestId = '', streamerRecoveryExhausted = false;
             var streamerRestartTimer = {running:false}, streamer = null, nativeRuntimeReady = true;
-            var nativeRuntimeCapabilities = {}, prepares = 0;
+            var nativeRuntimeCapabilities = {}, av1Refused = false, prepares = 0;
             var CoreClient = {request:function(){prepares++; return 'prepare';}};
         )JS")).isError());
         QVERIFY(loadShellFunction(engine, QStringLiteral("startNativeStreamer")));
@@ -2615,7 +2615,7 @@ private slots:
             var sessionRecoveryPending = false, sessionRecoveryAwaitingAuth = false;
             var streamerRecoveryExhausted = false, streamerStopExpected = false, streamRecordingActive = false;
             var streamInputStateKnown = false, desiredStreamInputPaused = false;
-            var nativeRuntimeReady = true, nativeRuntimeCapabilities = {};
+            var nativeRuntimeReady = true, nativeRuntimeCapabilities = {}, av1Refused = false;
             var streamerRestartTimer = {running:false,stop:function(){this.running=false;}};
             var streamPollTimer = {stop:function(){},restart:function(){}};
             var CoreClient = {cancel:function(){},request:function(){return 'prepare';}};
@@ -2794,7 +2794,7 @@ private slots:
             var sessionClaimIsRecovery = false, streamerStartRequestId = '', streamerPrepareRequestId = '';
             var sessionRecoveryPending = false, sessionRecoveryAwaitingAuth = false, recoveryDiscoveryRequestId = '', recoverySessionId = '';
             var streamerStopRequestId = '', streamStopRequestId = '', streamPollRequestId = '';
-            var NativeStreamRuntime = {running: false}, nativeRuntimeCapabilities = {};
+            var NativeStreamRuntime = {running: false}, nativeRuntimeCapabilities = {}, av1Refused = false;
             var nativeRuntimeReady = true, prepares = 0, claims = 0, discoveries = 0;
             var streamerRestartTimer = {running: false, restarts: 0,
                 restart: function() { this.running = true; this.restarts++; },

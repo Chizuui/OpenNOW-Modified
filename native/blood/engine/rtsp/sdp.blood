@@ -49,6 +49,26 @@ priv fn first_word(s: str) -> str {
     if words.len() > 0 { words[0].clone() } else { "" }
 }
 
+/// Codecs the seat can encode. Its video section has one `a=fmtp:<format>` line per codec,
+/// numbered 100..=109 for H.264, 111..=119 for H.265 and 121..=129 for AV1 (Windows Bifrost2
+/// `0x1803b08f0` reads them, `0x18021eda0` holds the ranges). Other numbers name no codec.
+pub fn offered_codec_formats(sdp: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let in_video = false
+    for line in engine.text.trimmed_lines(main_document(sdp)) {
+        if engine.text.strip_prefix(line, "m=") is .Some(media) {
+            if in_video { break }
+            in_video = std.text.eq_ignore_ascii_case(first_word(media), "video")
+            continue
+        }
+        if !in_video { continue }
+        let .Some(fmtp) = engine.text.strip_prefix(line, "a=fmtp:") else { continue }
+        let format = engine.text.parse_u8(first_word(fmtp)) ?? 0
+        if format >= 100 && format < 130 && format != 110 && format != 120 { out.push(format) }
+    }
+    out
+}
+
 /// The `a=control:` value of the first `kind` media section that names a stream.
 pub fn media_control(sdp: str, kind: str) -> Option<str> {
     let current: str = ""

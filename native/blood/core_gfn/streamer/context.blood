@@ -23,7 +23,7 @@ pub fn StreamerService.prepare_embedded(
     check_accepted_profile(session)?
     let context = streamer_context(move session, settings)
     let capabilities = params.index("runtimeCapabilities")
-    if !capabilities.is_null() { attach_capabilities(mut context, settings, capabilities.to_value())? }
+    if !capabilities.is_null() { attach_capabilities(mut context, settings, capabilities.to_value(), params.index("av1Refused").is_true())? }
     if context.index("settings").index("enableHdr").is_true() {
         // The codec is client-selected (CloudMatch no longer carries it, matching the official
         // client), so HDR is validated against the normalized settings codec, not the raw profile.
@@ -90,10 +90,12 @@ priv fn attach_capabilities(
     mut context: core_app.json.Value,
     settings: core_app.json.Value,
     capabilities: core_app.json.Value,
+    av1_refused: bool,
 ) -> () fails { StreamerError } {
     let accepted = context.index("settings").to_value()
     let profile = context.index("session").index("negotiatedStreamProfile").to_value()
     let negotiated = accepted.clone()
+    negotiated.set("av1Refused", core_app.json.bool(av1_refused))
     if !accepted.index("transportMode").is_str("webrtc") && !profile.index("codec").is_string() {
         negotiated.set("codec", core_app.json.string(settings.index("codec").str_or("auto")))
     }
@@ -121,6 +123,15 @@ priv fn attach_capabilities(
         target.set("colorQuality", resolved.index("colorQuality").to_value())
         target.set("nativeHdrSupported", resolved.index("nativeHdrSupported").to_value())
     })
+    // For a seat whose offer has no AV1. Only a codec that keeps the accepted mode.
+    if codec != "av1" || !profile.index("codec").is_null() { return }
+    negotiated.set("av1Refused", core_app.json.bool(true))
+    let next = match try StreamerService.embedded_session_settings(negotiated, capabilities) { .Ok(found) => found, .Err(_) => return }
+    for key in ["resolution", "fps", "colorQuality", "enableHdr"] {
+        if !same(next.index(key), resolved.index(key)) { return }
+    }
+    let fallback = std.text.ascii_upper_str(next.index("codec").str_or("h264")).clone()
+    let _ = context.update("settings", { mut target => target.set("codecFallback", core_app.json.string(fallback)) })
 }
 
 /// Whether the resolved settings deliver the accepted colour, range and codec unchanged.

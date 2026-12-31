@@ -9,6 +9,27 @@ PLAY must return 200; 455 is a failed startup. The existing reverse-direction
 PLAY gate still prevents upstream application data before PLAY succeeds.
 If the session terminates during the readiness wait, startup returns the failure
 without sending PLAY.
+
+The DESCRIBE video section names the codecs a seat can encode, one
+`a=fmtp:<format>` line each: 100 to 109 is H.264, 111 to 119 is H.265 and 121 to
+129 is AV1. Windows Bifrost2 collects them at `0x1803b08f0`, tests the ranges at
+`0x18021eda0`, and before ANNOUNCE takes the first codec of its preference list
+that the seat has (`0x18021f350`, "Server does not support %s"). OpenNOW does the
+same for AV1: when the list has no AV1, ANNOUNCE uses Core's `codecFallback`,
+H.265 when this device decodes it in the accepted mode, otherwise H.264. The
+offered numbers are logged as `codec_formats` in `describe-shape`, and the ready
+status carries the codec in use. The ranges come from static analysis. A YES
+alliance seat listed 101 to 105 and 111 to 115 in three live sessions, so no AV1.
+
+A seat that cannot serve AV1 still answers ANNOUNCE with 200 and refuses at PLAY.
+On a YES alliance seat all seven AV1 attempts got 400 or 455, while H.264 and
+H.265 sessions got 200. When the list is empty or names AV1 anyway, PLAY 400 or
+455 fails with `nvst-av1-refused` instead of `nvst-rtsp-failed`. Qt then sends
+`av1Refused` with every `streamer.prepare` until it restarts, and Core resolves
+the codec as Auto without AV1. The normal recovery path reclaims the same cloud
+session for that attempt. Confirmed live: the same session played H.265 5.6
+seconds after its AV1 refusal.
+
 On the DTLS bundle path, the shared video startup clock remains parked during
 authentication and starts when PLAY succeeds. Both unified video and the
 dedicated Mjolnir receiver share that clock.

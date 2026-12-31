@@ -22,7 +22,11 @@ priv linear struct Negotiation { outcome: Result<Negotiated, NvstRtspError>, bou
 
 /// Runs OPTIONS, DESCRIBE and SETUP against a seat with this offer; `more` answers what follows.
 priv fn negotiation(offer: str, setup_headers: str, more: Vec<Vec<base.ws.Message>>) -> Negotiation needs { std.sys.Threads, Online } fails { base.net.Error, std.json.Bad } {
-    let context = protocol.SessionContext.parse(CONTEXT)?
+    negotiation_in(CONTEXT, offer, setup_headers, more)?
+}
+
+priv fn negotiation_in(session: str, offer: str, setup_headers: str, more: Vec<Vec<base.ws.Message>>) -> Negotiation needs { std.sys.Threads, Online } fails { base.net.Error, std.json.Bad } {
+    let context = protocol.SessionContext.parse(session)?
     let script: Vec<Vec<base.ws.Message>> = [answer(1, "", ""), answer(2, "Session: rtsp-session;timeout=60\r\n", offer), answer(3, setup_headers, "")]
     for m in more { script.push(m.clone()) }
     let Bout { client, seat } = scripted(0, move script)?
@@ -79,6 +83,33 @@ test "a negotiated session hands over the seat's peers, keys and credentials, th
         ] { assert text.contains(part) }
         // The receiver accepts what negotiation hands over.
         let _ = transport.NvstVideoConfig.from_legacy_handoff(handoff, .None)?
+    }
+}
+
+test "AV1 gives way before ANNOUNCE only when the seat lists other codecs" {
+    let av1 = protocol.SessionContext.parse(r#"{"session":{"sessionId":"s","serverIp":"seat","negotiatedStreamProfile":{"codec":null}},"settings":{"codec":"AV1","codecFallback":"H265"},"shortcuts":{}}"#)?
+    let h264 = protocol.SessionContext.parse(r#"{"session":{"sessionId":"s","serverIp":"seat"},"settings":{"codec":"H264","codecFallback":"H265"},"shortcuts":{}}"#)?
+    let bare = protocol.SessionContext.parse(r#"{"session":{"sessionId":"s","serverIp":"seat"},"settings":{"codec":"AV1"},"shortcuts":{}}"#)?
+    let offer = "v=0\r\nm=audio 0 RTP/AVP\r\na=fmtp:121 x\r\nm=video 47998 RTP/AVP\r\na=fmtp:96 x\r\na=fmtp:100 sprop-parameter-sets=AAAA;\r\na=fmtp:111 sprop-parameter-sets=AAAA;\r\nm=application 0 RTP/AVP\r\na=fmtp:125 x\r\n;;v=0\r\nm=video 1 RTP/AVP\r\na=fmtp:121 x\r\n"
+    assert offered_codec_formats(offer) == [100u8, 111u8]
+    assert unoffered_av1_fallback(av1, [100u8, 111u8]) == Option<str>.Some("H265")
+    assert unoffered_av1_fallback(av1, [100u8, 111u8, 121u8]).is_none()
+    assert unoffered_av1_fallback(av1, []).is_none()
+    assert unoffered_av1_fallback(h264, [111u8]).is_none()
+    assert unoffered_av1_fallback(bare, [100u8, 111u8]).is_none()
+}
+
+test "a seat without AV1 is announced with the fallback codec" {
+    provide { Bench } {
+        let context = CONTEXT.replace(r#""codec":"AV1","fps""#, r#""fps""#).replace(r#""codec":"H264""#, r#""codec":"AV1","codecFallback":"H265""#)
+        let n = negotiation_in(context, "${OFFER}a=fmtp:100 x\r\na=fmtp:111 x\r\n", SETUP_HEADERS, [])?
+        let Negotiation { outcome, bout } = move n
+        let Bout { client, seat } = move bout
+        client.release()
+        let _ = seat.requests()
+        let made = move outcome?
+        assert std.json.encode(made.handoff).contains(r#""codec":"H265""#)
+        assert made.announce_body.contains("vqos[0].bitStreamFormat:1") && made.media_config.codec == .H265
     }
 }
 

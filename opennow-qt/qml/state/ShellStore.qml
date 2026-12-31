@@ -843,6 +843,8 @@ QtObject {
     property int recordingToggleRequestGeneration: 0
     property int shortcutActionGeneration: 0
     property var runtimeStreamProfile: ({})
+    // The server refused to play AV1. Kept until OpenNOW restarts, which tries AV1 again.
+    property bool av1Refused: false
     property bool antiAfkEnabled: false
     // Ctrl+Shift+F12 while frame generation is on: the source frame slot repeats the
     // latest generated frame instead of the decoded one.
@@ -2520,7 +2522,8 @@ QtObject {
         }
         streamerPrepareRequestId = CoreClient.request("streamer.prepare", {
             session: activeSession,
-            runtimeCapabilities: nativeRuntimeCapabilities
+            runtimeCapabilities: nativeRuntimeCapabilities,
+            av1Refused: av1Refused
         }, 15000)
         if (streamerPrepareRequestId === "")
             acceptStreamerSnapshot(Object.assign({}, streamer, {
@@ -3722,6 +3725,10 @@ QtObject {
                 streamerDetectionMessage = message
             } else if (pending.operation === "start") {
                 streamerStartRequestId = ""
+                // Read here: the transport's own stop error usually arrives first, and
+                // acceptStreamerSnapshot then ignores this one.
+                if (response.code === "nvst-av1-refused")
+                    av1Refused = true
                 updateStreamerFields({status: "error", message: message,
                                       errorCode: String(response.code || "native_stream_error")})
             } else if (pending.operation === "stop") {
@@ -3997,6 +4004,9 @@ QtObject {
             fields.status = event.status === "ready" ? "streaming" : String(event.status || "streaming")
             fields.message = String(event.message || streamMessage)
             fields.termination = event.termination || null
+            // The streamer leaves AV1 for another codec when the seat does not offer it.
+            if (event.codec)
+                fields.codec = String(event.codec).toUpperCase()
         } else if (type === "error") {
             fields.status = "error"
             fields.message = String(event.message || qsTr("Native media runtime failed"))

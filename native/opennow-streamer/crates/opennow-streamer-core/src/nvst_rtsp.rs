@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use opennow_streamer_platform::MediaStreamConfig;
+use opennow_streamer_platform::{MediaStreamConfig, MediaVideoCodec};
 use opennow_streamer_protocol::SessionContext;
 use opennow_streamer_transport::nvst::{
     MAX_CONTROL_REPORT_BYTES, MAX_NVST_VIDEO_PEER_PORTS, MIN_CONTROL_REPORT_BYTES,
@@ -965,7 +965,7 @@ impl PreparedNvstRtspSession {
                     NvstRtspError::new("nvst-rtsp-failed", "RTSPS client is unavailable")
                 })?
                 .request("PLAY", &self.target, &play_headers, "")?;
-            ensure_rtsp_ok("PLAY", &play)?;
+            ensure_play_ok(&play, self.media_config.codec)?;
         }
 
         self.check_startup()?;
@@ -1281,8 +1281,14 @@ fn prepare_on_endpoint(
     opennow_streamer_protocol::log::log_line(
         "INFO",
         "rtsps",
-        &format!("describe-shape {}", describe_media_shape(&describe.body),),
+        &format!(
+            "describe-shape {} codec_formats={:?}",
+            describe_media_shape(&describe.body),
+            offered_codec_formats(&describe.body),
+        ),
     );
+    let without_av1 = context_without_unoffered_av1(context, &describe.body);
+    let context = without_av1.as_ref().unwrap_or(context);
     let stream = super::media_stream_config(context);
     opennow_streamer_protocol::log::log_line(
         "INFO",
@@ -2003,6 +2009,17 @@ fn ensure_rtsp_ok(step: &str, response: &RtspResponse) -> Result<(), NvstRtspErr
     }
 }
 
+/// Seats that cannot serve AV1 accept its ANNOUNCE and only refuse at PLAY. The separate code
+/// lets the app attach again with another codec, for a seat `context_without_unoffered_av1` missed.
+fn ensure_play_ok(response: &RtspResponse, codec: MediaVideoCodec) -> Result<(), NvstRtspError> {
+    ensure_rtsp_ok("PLAY", response).map_err(|mut failure| {
+        if codec == MediaVideoCodec::Av1 && matches!(response.status, 400 | 455) {
+            failure.code = "nvst-av1-refused";
+        }
+        failure
+    })
+}
+
 fn header_value<'a>(response: &'a RtspResponse, name: &str) -> Option<&'a str> {
     response
         .headers
@@ -2287,6 +2304,49 @@ fn media_control(sdp: &str, kind: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Codecs the seat can encode. Its video section has one `a=fmtp:<format>` line per codec,
+/// numbered 100..=109 for H.264, 111..=119 for H.265 and 121..=129 for AV1 (Windows Bifrost2
+/// `0x1803b08f0` reads them, `0x18021eda0` holds the ranges). Other numbers name no codec.
+fn offered_codec_formats(sdp: &str) -> Vec<u8> {
+    sdp.split("||")
+        .next()
+        .unwrap_or_default()
+        .split(";;")
+        .next()
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| !line.starts_with("m=video"))
+        .skip(1)
+        .take_while(|line| !line.starts_with("m="))
+        .filter_map(|line| line.strip_prefix("a=fmtp:")?.split_whitespace().next())
+        .filter_map(|format| format.parse().ok())
+        .filter(|format| matches!(format, 100..=109 | 111..=119 | 121..=129))
+        .collect()
+}
+
+/// The context with Core's `codecFallback` when AV1 was selected and the seat lists other codecs
+/// only. The official client also skips an unlisted codec before ANNOUNCE. A seat that lists
+/// nothing keeps AV1, and `ensure_play_ok` still reports its refusal.
+fn context_without_unoffered_av1(context: &SessionContext, sdp: &str) -> Option<SessionContext> {
+    let formats = offered_codec_formats(sdp);
+    if negotiated_codec(context) != "AV1"
+        || formats.is_empty()
+        || formats.iter().any(|format| *format > 120)
+    {
+        return None;
+    }
+    let fallback = context.settings.get("codecFallback")?.as_str()?.to_owned();
+    opennow_streamer_protocol::log::log_line(
+        "WARN",
+        "rtsps",
+        &format!("codec AV1 is not offered by the seat; using {fallback}"),
+    );
+    let mut context = context.clone();
+    context.settings["codec"] = json!(fallback);
+    Some(context)
 }
 
 fn video_qos_offers(sdp: &str) -> VideoQosOffers {
@@ -2734,6 +2794,61 @@ mod tests {
                 "nvst-connect-failed" | "nvst-service-unavailable"
             ));
         }
+    }
+
+    #[test]
+    fn av1_gives_way_before_announce_only_when_the_seat_lists_other_codecs() {
+        let context: SessionContext = serde_json::from_value(json!({
+            "session":{"sessionId":"seat","serverIp":"203.0.113.9",
+                "negotiatedStreamProfile":{"codec":null}},
+            "settings":{"codec":"AV1","codecFallback":"H265"}, "shortcuts":{}
+        }))
+        .unwrap();
+        let offer = |formats: &[u8]| {
+            let formats: String = formats
+                .iter()
+                .map(|format| format!("a=fmtp:{format} sprop-parameter-sets=AAAA;\r\n"))
+                .collect();
+            format!(
+                "v=0\r\nm=audio 0 RTP/AVP\r\na=fmtp:121 x\r\nm=video 47998 RTP/AVP\r\n{formats}\
+                 m=application 0 RTP/AVP\r\na=fmtp:125 x\r\n;;v=0\r\nm=video 1 RTP/AVP\r\na=fmtp:121 x\r\n"
+            )
+        };
+        let codec = |context: &SessionContext, formats: &[u8]| {
+            let changed = context_without_unoffered_av1(context, &offer(formats));
+            negotiated_codec(changed.as_ref().unwrap_or(context))
+        };
+        assert_eq!(offered_codec_formats(&offer(&[96, 100, 111])), [100, 111]);
+        assert_eq!(codec(&context, &[100, 111]), "H265");
+        assert_eq!(codec(&context, &[100, 111, 121]), "AV1");
+        assert_eq!(codec(&context, &[]), "AV1");
+        assert_eq!(codec(&context, &[96]), "AV1");
+
+        let mut h264 = context.clone();
+        h264.settings["codec"] = json!("H264");
+        assert_eq!(codec(&h264, &[111]), "H264");
+        let mut no_fallback = context;
+        no_fallback.settings["codecFallback"] = Value::Null;
+        assert_eq!(codec(&no_fallback, &[100, 111]), "AV1");
+    }
+
+    #[test]
+    fn only_a_refused_av1_play_asks_for_another_codec() {
+        let code = |status, codec| {
+            let response = RtspResponse {
+                status,
+                status_text: "Refused".to_owned(),
+                headers: HashMap::new(),
+                body: String::new(),
+            };
+            ensure_play_ok(&response, codec).map_or_else(|failure| failure.code, |()| "ok")
+        };
+        for status in [400, 455] {
+            assert_eq!(code(status, MediaVideoCodec::Av1), "nvst-av1-refused");
+            assert_eq!(code(status, MediaVideoCodec::H265), "nvst-rtsp-failed");
+        }
+        assert_eq!(code(503, MediaVideoCodec::Av1), "nvst-service-unavailable");
+        assert_eq!(code(200, MediaVideoCodec::Av1), "ok");
     }
 
     #[test]

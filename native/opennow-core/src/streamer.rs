@@ -469,7 +469,8 @@ impl StreamerService {
             None
         } else {
             Some(normalize_codec_name(&requested).ok_or_else(|| invalid("Unknown video codec"))?)
-        };
+        }
+        .filter(|codec| *codec != "av1" || settings["av1Refused"] != true);
         if color.ends_with("_444") {
             if (hdr && codec_decodes(&selected, "h265", "10bit_444", true))
                 || codec_decodes(&selected, "h265", color, false)
@@ -659,6 +660,7 @@ impl StreamerService {
             {
                 negotiated_settings["codec"] = json!(settings["codec"].as_str().unwrap_or("auto"));
             }
+            negotiated_settings["av1Refused"] = params["av1Refused"].clone();
             let resolved = Self::embedded_session_settings(
                 &negotiated_settings,
                 &params["runtimeCapabilities"],
@@ -699,6 +701,20 @@ impl StreamerService {
             context["settings"]["codec"] = json!(codec.to_ascii_uppercase());
             context["settings"]["colorQuality"] = resolved["colorQuality"].clone();
             context["settings"]["nativeHdrSupported"] = resolved["nativeHdrSupported"].clone();
+            // For a seat whose offer has no AV1. Only a codec that keeps the accepted mode.
+            if codec == "av1" && context["session"]["negotiatedStreamProfile"]["codec"].is_null() {
+                negotiated_settings["av1Refused"] = json!(true);
+                if let Ok(next) = Self::embedded_session_settings(
+                    &negotiated_settings,
+                    &params["runtimeCapabilities"],
+                ) && ["resolution", "fps", "colorQuality", "enableHdr"]
+                    .iter()
+                    .all(|key| next[*key] == resolved[*key])
+                {
+                    context["settings"]["codecFallback"] =
+                        json!(next["codec"].as_str().map(str::to_ascii_uppercase));
+                }
+            }
         }
         // The codec is client-selected (CloudMatch no longer carries it, matching
         // the official client), so validate HDR against the normalized settings
@@ -1321,6 +1337,9 @@ fn requested_resolution_pixels(settings: &Value) -> Option<u64> {
 }
 
 fn auto_av1_eligible(settings: &Value, capabilities: &Value, hdr: bool) -> bool {
+    if settings["av1Refused"] == true {
+        return false;
+    }
     if crate::frame_rate::snap_frame_rate(settings["fps"].as_i64().unwrap_or(60)) > 120 {
         return false;
     };
@@ -3931,6 +3950,35 @@ mod tests {
             .unwrap();
         assert_eq!(prepared["context"]["settings"]["codec"], "H265");
         assert_eq!(prepared["context"]["settings"]["colorQuality"], "10bit_420");
+    }
+
+    #[test]
+    fn a_refused_av1_attaches_with_the_next_decodable_codec() {
+        let service = StreamerService::new();
+        for (hevc, refused, expected, fallback) in [
+            (true, false, "AV1", json!("H265")),
+            (false, false, "AV1", json!("H264")),
+            (true, true, "H265", Value::Null),
+            (false, true, "H264", Value::Null),
+        ] {
+            for codec in ["av1", "auto"] {
+                let params = json!({"session":{"sessionId":"seat","status":2,
+                "negotiatedStreamProfile":{"codec":null,"codecSource":"unreported"}},
+                "av1Refused":refused,
+                "runtimeCapabilities":{"protocolVersion":STREAMER_PROTOCOL_VERSION,"videoBackends":[{
+                    "backend":"d3d11","available":true,"codecs":[
+                        {"codec":"h264","available":true,"colorQualities":["8bit_420"]},
+                        {"codec":"h265","available":hevc,"colorQualities":["8bit_420"]},
+                        {"codec":"av1","available":true,"colorQualities":["8bit_420"]}
+                    ]}]}});
+                let prepared = service
+                    .prepare_embedded(&params, &json!({"codec":codec,"colorQuality":"8bit_420"}))
+                    .unwrap();
+                assert_eq!(prepared["context"]["settings"]["codec"], expected);
+                assert_eq!(prepared["context"]["settings"]["codecFallback"], fallback);
+                assert!(prepared["context"]["settings"]["av1Refused"].is_null());
+            }
+        }
     }
 
     #[test]

@@ -132,6 +132,19 @@ test "prepare_adopts_the_resolved_color_when_the_session_omits_one" {
     assert output.index("colorQuality").is_str("10bit_420")
 }
 
+test "a_refused_av1_attaches_with_the_next_decodable_codec" {
+    let template = r#"{"session":{"sessionId":"seat","status":2,"negotiatedStreamProfile":{"codec":null,"codecSource":"unreported"}},"av1Refused":@refused,"runtimeCapabilities":{"protocolVersion":8,"videoBackends":[{"backend":"d3d11","available":true,"codecs":[{"codec":"h264","available":true,"colorQualities":["8bit_420"]},{"codec":"h265","available":@hevc,"colorQualities":["8bit_420"]},{"codec":"av1","available":true,"colorQualities":["8bit_420"]}]}]}}"#
+    let cases: Vec<(str, str, str, str)> = [(ON, OFF, "AV1", "H265"), (OFF, OFF, "AV1", "H264"), (ON, ON, "H265", ""), (OFF, ON, "H264", "")]
+    for c in cases { for codec in ["av1", "auto"] {
+        let params = filled(template, [("@hevc", c.0.clone()), ("@refused", c.1.clone())])
+        let settings = filled(r#"{"codec":"@codec","colorQuality":"8bit_420"}"#, [("@codec", codec.clone())])
+        let output = member(StreamerService.prepare_embedded(params, settings)?, "context", "settings")
+        assert output.index("codec").is_str(c.2)
+        assert output.index("codecFallback").str_or("") == c.3
+        assert output.index("av1Refused").is_null()
+    } }
+}
+
 test "embedded_macos_prepare_checks_negotiated_color_before_attachment" {
     let template = r#"{"session":{"sessionId":"resume","status":2,"negotiatedStreamProfile":{"codec":"H265","colorQuality":"@color"}},"runtimeCapabilities":{"protocolVersion":8,"videoBackends":[{"backend":"videotoolbox","platform":"macos","available":true,"codecs":[{"codec":"h265","available":true,"colorQualities":["8bit_420","10bit_420"]}]}]}}"#
     let settings = json(r#"{"codec":"auto","colorQuality":"8bit_420"}"#)

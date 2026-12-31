@@ -116,6 +116,19 @@ pub fn ensure_rtsp_ok(step: str, response: RtspResponse, mut notes: Notes) fails
     fail NvstRtspError.new(code, message)
 }
 
+/// Fails unless PLAY answered 200. Seats that cannot serve AV1 accept its ANNOUNCE and only refuse
+/// here, so that refusal gets its own code and the app attaches again with another codec. This is
+/// for a seat `unoffered_av1_fallback` missed.
+pub fn ensure_play_ok(response: RtspResponse, codec: platform.MediaVideoCodec, mut notes: Notes) fails { NvstRtspError } {
+    match try ensure_rtsp_ok("PLAY", response, mut notes) {
+        .Ok(_) => {}
+        .Err(e) => {
+            if codec == .Av1 && (response.status == 400 || response.status == 455) { fail NvstRtspError.new("nvst-av1-refused", e.message) }
+            fail e
+        }
+    }
+}
+
 /// The order a match is searched for within one line, as the Rust client has it.
 priv const SRTP_PROFILES: [str; 8] = [
     "AEAD_AES_128_GCM_8", "AEAD_AES_256_GCM_8", "AEAD_AES_128_GCM", "AEAD_AES_256_GCM",

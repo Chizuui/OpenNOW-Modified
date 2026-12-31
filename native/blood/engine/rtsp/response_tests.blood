@@ -44,6 +44,19 @@ test "a refused step maps its status to a stable code" {
     }
 }
 
+test "only a refused AV1 PLAY asks for another codec" {
+    let cases: Vec<(u16, platform.MediaVideoCodec, str)> = [
+        (400, .Av1, "nvst-av1-refused"), (455, .Av1, "nvst-av1-refused"), (455, .H265, "nvst-rtsp-failed")
+        (503, .Av1, "nvst-service-unavailable"), (200, .Av1, "ok")
+    ]
+    for c in cases {
+        let notes = Notes.new()
+        let response = RtspResponse { status: c.0, status_text: "Refused", headers: [], body: "" }
+        let code = match try ensure_play_ok(response, c.1, mut notes) { .Ok(_) => "ok", .Err(e) => e.code.clone() }
+        assert code == c.2
+    }
+}
+
 priv fn url_code(endpoint: str) -> str {
     match try rtsp_endpoint_urls(endpoint) { .Ok(urls) => "${urls.websocket} ${urls.target}", .Err(e) => e.code.clone() }
 }

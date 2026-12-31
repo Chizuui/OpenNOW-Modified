@@ -1135,6 +1135,10 @@ impl Engine {
         let replay_enabled = self.media_session.is_some()
             && ReplayBufferConfig::from_settings(&context.settings).enabled;
         let stream_presentation = media_stream_config(&context);
+        let stream_codec = context
+            .nvst_video
+            .as_ref()
+            .map(|handoff| handoff["codec"].clone());
         let generation = {
             let mut lifecycle = lock_lifecycle(&self.lifecycle);
             lifecycle.generation = lifecycle.generation.wrapping_add(1);
@@ -1299,6 +1303,7 @@ impl Engine {
             "status",
             json!({
                 "status": "ready",
+                "codec": stream_codec,
                 "message": "NVST authenticated media path initialized"
             }),
         ));

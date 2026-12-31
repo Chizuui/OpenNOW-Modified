@@ -905,6 +905,11 @@ QtObject {
         ShellStore.streamer = {status:"stopped"}
         ShellStore.streamerStartRequestId = ""
         ShellStore.streamerPrepareRequestId = ""
+        ShellStore.nativeRequests = {"fixture-av1-start":{operation:"start"}}
+        ShellStore.streamerStartRequestId = "fixture-av1-start"
+        ShellStore.acceptNativeResponse({id:"fixture-av1-start", type:"error",
+            code:"nvst-av1-refused", message:"PLAY failed: 455"})
+        check(ShellStore.av1Refused, "a late AV1 refusal counts after the transport already stopped")
         ShellStore.recoverStreamingSession("connection lost")
         const recoveryProbe = client.calls[client.calls.length - 1]
         check(recoveryProbe.method === "session.poll", "probe the exact seat before resume")
@@ -940,6 +945,8 @@ QtObject {
         id = ShellStore.streamPollRequestId
         client.responseReceived(id, {session:{sessionId:"fixture", status:2, phase:"ready", resumePending:false}})
         check(client.calls.some(call => call.method === "streamer.prepare"), "prepare only after ready poll")
+        check(client.calls.filter(call => call.method === "streamer.prepare").pop().params.av1Refused === true,
+              "the next attachment leaves AV1 out")
         check(ShellStore.streamStartedAtMs === sessionStartedAt
             && Number(ShellStore.streamer.sessionStartedAtMs) > sessionStartedAt,
             "discovery, claim, resume polling, and native restart retain the original session clock")
@@ -960,8 +967,10 @@ QtObject {
               "stalled cleanup must retain native resource ownership")
         ShellStore.streamerStopRequestId = ""
         client.state = "stopped"
-        ShellStore.streamer = {sessionId:"fixture", status:"streaming"}
+        ShellStore.streamer = {sessionId:"fixture", status:"streaming", codec:"AV1"}
+        ShellStore.acceptNativeEvent({type:"status", status:"ready", codec:"H265"})
         ShellStore.acceptNativeEvent({type:"status", event:"first-frame", status:"streaming", backend:"fixture"})
+        check(ShellStore.streamer.codec === "H265", "the shown codec follows a seat without AV1")
         check(ShellStore.streamerRestartAttempts === 0 && ShellStore.sessionReconnectAttempts === 0,
               "video recovery must restore retry budgets")
         ShellStore.settings = ({})

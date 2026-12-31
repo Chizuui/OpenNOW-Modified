@@ -180,6 +180,7 @@ priv fn Engine.run_session(
     e.transports.stop_receivers()
     e.stop_media_resources()
     let stream = if prepared is .Some(p) { p.media_config } else { media_stream_config(context) }
+    let codec = match stream.codec { .H264 => "H264", .H265 => "H265", .Av1 => "AV1" }
     if e.runtime.is_some() {
         let codec = match stream.codec { .H264 => "H264", .H265 => "H265", .Av1 => "Av1" }
         let color = match stream.color_quality { .EightBit420 => "EightBit420", .EightBit444 => "EightBit444", .TenBit420 => "TenBit420", .TenBit444 => "TenBit444" }
@@ -209,6 +210,7 @@ priv fn Engine.run_session(
     e.open_microphone(command, context, microphone_available)
     let status = engine.json.Object.new()
     status.set_str("status", "ready")
+    status.set_str("codec", codec)
     status.set_str("message", "NVST authenticated media path initialized")
     let _ = e.events.send(protocol.event("status", status.finish()))
 

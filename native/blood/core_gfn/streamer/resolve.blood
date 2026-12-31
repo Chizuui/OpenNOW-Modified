@@ -225,6 +225,7 @@ priv fn fixed_codec(
     if requested != "auto" {
         fixed = normalize_codec_name(requested)
         if fixed.is_none() { fail invalid("Unknown video codec") }
+        if settings.index("av1Refused").is_true() && fixed == Option<str>.Some("av1") { fixed = .None }
     }
     if !profile.color.ends_with("_444") { return fixed }
     let color = profile.color.clone()
