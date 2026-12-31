@@ -66,6 +66,9 @@ Item {
     readonly property bool generatedFramesOnly: frameGenerationEnabled && ShellStore.generatedFramesOnly
     readonly property var cards: metricCards()
     readonly property var compactMetrics: compactItems()
+    // Repeaters count rows and look the value up by index. A new array as the model
+    // would rebuild every row, icons included, on the GUI thread at each sample.
+    readonly property var emptyRow: ({key:"", label:"", text:"", value:"", unit:"", field:"", ink:"transparent"})
     property var history: ({})
     property double nowMs: Date.now()
     function shown(key) { return ShellStore.settings["statsShow" + key] !== false }
@@ -311,7 +314,8 @@ Item {
             height: 22; spacing: 10
             Rectangle { anchors.verticalCenter: parent.verticalCenter; width: 7; height: 7; radius: 4; color: root.statusColor }
             Repeater {
-                model: {
+                id: compactRepeater
+                readonly property var metrics: {
                     const metrics = []
                     if (root.shown("Fps")) metrics.push({value:root.format(root.read("framesPerSecond")), unit:"fps"})
                     if (root.shown("Ping")) metrics.push({value:root.format(root.read("pingMs")), unit:"ms"})
@@ -323,10 +327,11 @@ Item {
                     }
                     return metrics
                 }
+                model: metrics.length
                 delegate: Row {
                     id: compactMetric
-                    required property var modelData
                     required property int index
+                    readonly property var modelData: compactRepeater.metrics[index] || root.emptyRow
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: 10
                     Rectangle { visible: compactMetric.index > 0; width: 1; height: 14; anchors.verticalCenter: parent.verticalCenter; color: "#1AFFFFFF" }
@@ -346,10 +351,11 @@ Item {
                 }
             }
             Repeater {
-                model: root.featureBadges
+                model: root.featureBadges.length
                 delegate: Rectangle {
                     id: featureBadge
-                    required property var modelData
+                    required property int index
+                    readonly property var modelData: root.featureBadges[index] || root.emptyRow
                     width: badgeContents.implicitWidth + 16; height: 22; radius: 6
                     color: Qt.rgba(badge.color.r, badge.color.g, badge.color.b, 0.14)
                     Row {
@@ -421,11 +427,11 @@ Item {
                     width: parent.width - 32; x: 16; height: 69
                     spacing: 26
                     Repeater {
-                        model: root.heroCards
+                        model: root.heroCards.length
                         delegate: Item {
                             id: hero
-                            required property var modelData
                             required property int index
+                            readonly property var modelData: root.heroCards[index] || root.emptyRow
                             Layout.fillWidth: true; Layout.preferredWidth: 111; Layout.fillHeight: true
                             Rectangle { visible: hero.index > 0; x: -14; y: 8; width: 1; height: 45; color: "#14FFFFFF" }
                             Row {
@@ -457,10 +463,12 @@ Item {
                     }
                 }
                 Repeater {
-                    model: root.ledgerCards
+                    model: root.ledgerCards.length
                     delegate: Item {
                         id: ledger
-                        required property var modelData
+                        objectName: "statsLedgerRow"
+                        required property int index
+                        readonly property var modelData: root.ledgerCards[index] || root.emptyRow
                         width: panelContents.width; height: 33
                         Rule { width: parent.width }
                         RowLayout {

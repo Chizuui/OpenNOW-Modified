@@ -173,9 +173,14 @@ QtObject {
             "video and peer-filtered socket rates remain distinct in the expanded panel and report")
         const compactReceive = find(stats, "compactSocketReceive")
         const compactBar = find(stats, "compactStatsBar")
+        const ledgerRow = find(stats, "statsLedgerRow")
         check(compactReceive && compactReceive.text === qsTr("UDP RX") + " 82.1"
             && compactBar && compactBar.x >= 0 && compactBar.x + compactBar.width <= stats.width,
             "default compact F3 shows the measured socket rate within the viewport")
+        ShellStore.acceptNativeEvent({type:"telemetry", receiveBitrateMbps:83.4})
+        check(find(stats, "compactSocketReceive") === compactReceive && compactReceive.text === qsTr("UDP RX") + " 83.4"
+            && find(stats, "statsLedgerRow") === ledgerRow,
+            "a sample updates the existing rows; rebuilding them stalls the video every second")
         ShellStore.acceptNativeEvent({type:"telemetry", receiveBitrateMbps:null})
         check(stats.read("receiveBitrateMbps") === null && stats.report().includes("STREAM UDP RECEIVE: N/A Mbps"),
             "unavailable socket samples must not retain a previous rate")
