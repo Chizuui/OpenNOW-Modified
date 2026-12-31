@@ -308,15 +308,15 @@ test "encoded input tells open full and closed channels apart" {
         let p = connected_pair()?
         defer p.release()
         let kilobyte = reliable(1024)
-        assert p.channels.send_encoded(mut p.local, reliable(64)) == .Sent
+        assert p.channels.send_encoded(mut p.local, reliable(64), .Normal) == .Sent
         while p.channels.send_control(mut p.local, kilobyte.bytes) {}
-        assert p.channels.send_encoded(mut p.local, kilobyte) == .Deferred
+        assert p.channels.send_encoded(mut p.local, kilobyte, .Normal) == .Deferred
         p.local.disconnect()
-        assert p.channels.send_encoded(mut p.local, reliable(64)) == .Closed
+        assert p.channels.send_encoded(mut p.local, reliable(64), .Normal) == .Closed
         let unestablished = webrtc.RtcConfig.new().build(std.perf.now_ns())?
         defer unestablished.free()
         let unopened = NvstInputChannels.create(mut unestablished, true)
-        assert unopened.send_encoded(mut unestablished, reliable(64)) == .Closed
+        assert unopened.send_encoded(mut unestablished, reliable(64), .Normal) == .Closed
     }
 }
 
@@ -324,16 +324,16 @@ test "input waits without a write until the server is ready but a dead channel i
     provide { webrtc.Native } {
         let waiting = webrtc.RtcConfig.new().build(std.perf.now_ns())?
         defer waiting.free()
-        assert InputGate { allowed: true }.send(mut waiting, reliable(64)) == .Deferred
+        assert InputGate { allowed: true }.send(mut waiting, reliable(64), .Normal) == .Deferred
         let p = connected_pair()?
         defer p.release()
         let buffered = p.channels.buffered_total(p.local)
-        for allowed in [true, false] { assert InputGate { channels: .Some(p.channels), allowed }.send(mut p.local, reliable(64)) == .Deferred }
+        for allowed in [true, false] { assert InputGate { channels: .Some(p.channels), allowed }.send(mut p.local, reliable(64), .Normal) == .Deferred }
         assert p.channels.buffered_total(p.local) == buffered
         p.local.disconnect()
-        assert InputGate { channels: .Some(p.channels), allowed: true }.send(mut p.local, reliable(64)) == .Closed
+        assert InputGate { channels: .Some(p.channels), allowed: true }.send(mut p.local, reliable(64), .Normal) == .Closed
         waiting.disconnect()
-        assert InputGate { allowed: true }.send(mut waiting, reliable(64)) == .Closed
+        assert InputGate { allowed: true }.send(mut waiting, reliable(64), .Normal) == .Closed
     }
 }
 
@@ -359,7 +359,7 @@ test "ordinary writes leave room for a whole shutdown" {
         let normal: u64 = 0
         while p.channels.send_control(mut p.local, report) { normal += report.len() }
         assert normal <= NORMAL_BUDGET && normal + report.len() > NORMAL_BUDGET
-        assert p.channels.send_encoded(mut p.local, reliable(report.len())) == .Deferred
+        assert p.channels.send_encoded(mut p.local, reliable(report.len()), .Normal) == .Deferred
         let teardown: u64 = 0
         let sent: u64 = 0
         while p.channels.send_control_teardown(mut p.local, commands[sent % 8]) {
@@ -369,6 +369,36 @@ test "ordinary writes leave room for a whole shutdown" {
         assert teardown >= batch && teardown <= TEARDOWN_RESERVE + report.len()
         assert !p.channels.send_control(mut p.local, report)
         assert p.channels.buffered_total(p.local) <= TRANSPORT_AGGREGATE_CAPACITY
+    }
+}
+
+test "movement leaves room for keys and controllers and goes out once the server answers" {
+    provide { webrtc.Native } {
+        let p = settled_pair()?
+        defer p.release()
+        let d = NvstInputDelivery.new()
+        defer d.release()
+        let codec = NvstInputCodec {}
+        let moves: u64 = 0
+        while d.is_empty() {
+            d.submit(mut codec, input_event(INPUT_MOUSE_RELATIVE, 22), 1, { m, class => p.channels.send_encoded(mut p.local, m, class) })?
+            moves += 1
+        }
+        let held_up = p.channels.buffered_total(p.local)
+        assert held_up <= MOTION_BUDGET && held_up + 44 > MOTION_BUDGET && moves == held_up / 44 + 1
+        assert p.channels.send_hid(mut p.local, sony_teardown_commands()[0], false)
+        assert p.channels.send_partial_control(mut p.local, Vec.filled<u8>(106, 0))
+        d.submit(mut codec, input_event(INPUT_KEY_UP, 18), 1, { m, class => p.channels.send_encoded(mut p.local, m, class) })?
+        assert d.is_empty()
+        d.submit(mut codec, input_event(INPUT_MOUSE_RELATIVE, 22), 1, { m, class => p.channels.send_encoded(mut p.local, m, class) })?
+        assert !d.is_empty()
+        // The player has stopped, and nothing but the answers brings the last movement out.
+        let ignored: Vec<webrtc.Event> = []
+        for _ in 0u64..5 {
+            p.tick(mut ignored)?
+            d.flush({ m, class => p.channels.send_encoded(mut p.local, m, class) })?
+        }
+        assert d.is_empty()
     }
 }
 

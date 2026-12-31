@@ -56,6 +56,13 @@ an address, but some GeForce NOW alliance seats never answer ICE on the bundle p
 DTLS ClientHello as the first datagram. This is OpenNOW's own and must be carried over to any newer
 str0m.
 
+### SCTP retransmission timers
+
+`src/sctp/mod.rs` sets the client association's retransmission timeout to 500 ms initially, 300 ms at
+least and 1000 ms at most, the official GeForce NOW client's defaults. The RFC 4960 values (3 s, 1 s,
+60 s) froze all input for seconds after a short dropout. This is OpenNOW's own and must be carried
+over to any newer str0m.
+
 ## Verification
 
 - `late_packet_in_front_of_waiting_frame` fails on unpatched 0.23.0
@@ -74,9 +81,11 @@ str0m.
 
 - `opennow-streamer-transport`'s `bundle_without_ice_starts_with_dtls_and_never_sends_stun` needs
   `set_fixed_peer`.
+- `opennow-streamer-transport`'s `a_lost_key_with_nothing_behind_it_is_resent_within_half_a_second`
+  fails with the RFC 4960 timers (1200 ms).
 
 ## Removal
 
 Delete this directory and its `[patch.crates-io]` entry when the workspace moves to
 str0m 0.25.0 or later, which contains these fixes and depends on `is` 0.12, and has another way
-to send without ICE. Keep the transport regression tests.
+to send without ICE and to set the SCTP timers. Keep the transport regression tests.

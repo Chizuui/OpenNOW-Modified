@@ -14,8 +14,8 @@ fn InputGate.ready_channels(g: InputGate) -> Option<NvstInputChannels> {
     if g.allowed && g.state.is_ready() { g.channels } else { .None }
 }
 
-fn InputGate.send(g: InputGate, mut rtc: webrtc.Rtc, message: NvstEncodedInput) -> NvstInputWrite {
-    if g.ready_channels() is .Some(channels) { return g.state.send_encoded(channels, mut rtc, message) }
+fn InputGate.send(g: InputGate, mut rtc: webrtc.Rtc, message: NvstEncodedInput, class: WriteClass) -> NvstInputWrite {
+    if g.ready_channels() is .Some(channels) { return g.state.send_encoded(channels, mut rtc, message, class) }
     if !rtc.is_alive() { return .Closed }
     if g.channels is .Some(channels) && !channels.encoded_channel_is_open(rtc, message) { .Closed } else { .Deferred }
 }
@@ -98,9 +98,9 @@ fn BundleInput.finish_handshake(mut i: BundleInput, w: ReceiverWorker, mut rtc: 
 fn BundleInput.submit(mut i: BundleInput, w: ReceiverWorker, mut rtc: webrtc.Rtc, bytes: [u8], move reply: Option<InputReply>) needs { protocol.log.LogSink } fails { BundleEnd } {
     let gate = i.gate
     let traced = w.trace && gate.ready_channels().is_some() && i.trace_input(bytes)
-    let result = try i.delivery.submit(mut i.codec, bytes, w.elapsed_us(), { message =>
+    let result = try i.delivery.submit(mut i.codec, bytes, w.elapsed_us(), { message, class =>
         if traced { protocol.log.LogSink.stderr("NVST encoded input tx: route=${message.route} bytes=${message.bytes.len()} raw=${diagnostic_hex(message.bytes, 128)}") }
-        let outcome = gate.send(mut rtc, message)
+        let outcome = gate.send(mut rtc, message, class)
         w.note_user_input(message, outcome)
         outcome
     })
@@ -136,8 +136,8 @@ priv fn BundleInput.trace_input(mut i: BundleInput, bytes: [u8]) -> bool needs {
 
 fn BundleInput.submit_text(mut i: BundleInput, w: ReceiverWorker, mut rtc: webrtc.Rtc, move text: protocol.text_input.UnicodeText, timestamp_us: u64) fails { BundleEnd } {
     let gate = i.gate
-    let result = try i.delivery.submit_text(move text, timestamp_us, { message =>
-        let outcome = gate.send(mut rtc, message)
+    let result = try i.delivery.submit_text(move text, timestamp_us, { message, class =>
+        let outcome = gate.send(mut rtc, message, class)
         w.note_user_input(message, outcome)
         outcome
     })
@@ -150,8 +150,8 @@ fn BundleInput.submit_text(mut i: BundleInput, w: ReceiverWorker, mut rtc: webrt
 fn BundleInput.flush(mut i: BundleInput, w: ReceiverWorker, mut rtc: webrtc.Rtc) fails { BundleEnd } {
     let gate = i.gate
     if !gate.allowed || gate.channels is .None { return }
-    let result = try i.delivery.flush({ message =>
-        let outcome = gate.send(mut rtc, message)
+    let result = try i.delivery.flush({ message, class =>
+        let outcome = gate.send(mut rtc, message, class)
         w.note_user_input(message, outcome)
         outcome
     })
@@ -175,8 +175,12 @@ fn BundleInput.update_cursor(mut i: BundleInput, w: ReceiverWorker, mut rtc: web
 fn BundleInput.pump_controllers(mut i: BundleInput, w: ReceiverWorker, mut rtc: webrtc.Rtc, now: u64) needs { std.sys.Stdio, protocol.log.LogSink } fails { BundleEnd } {
     let .Some(channels) = i.gate.ready_channels() else { return }
     if w.hid is .Some(endpoint) {
-        if i.delivery.is_empty() && !pump_hid_pending(endpoint.runtime, mut i.sony, mut i.codec, channels, mut rtc, mut i.rich_slots, webrtc.since(now, w.origin) / webrtc.NS_PER_US) {
-            fail w.input_lost("sony hid output could not be queued; stopping to prevent stuck input", .HidOutputBlocked)
+        if i.delivery.holds_only_motion() {
+            let before = i.rich_slots
+            if !pump_hid_pending(endpoint.runtime, mut i.sony, mut i.codec, channels, mut rtc, mut i.rich_slots, webrtc.since(now, w.origin) / webrtc.NS_PER_US) {
+                fail w.input_lost("sony hid output could not be queued; stopping to prevent stuck input", .HidOutputBlocked)
+            }
+            if i.rich_slots != before { i.delivery.retire_gamepads(i.rich_slots) }
         }
         if !pump_generic_hid_pending(endpoint.runtime.generic, mut i.generic, mut i.release_epoch, { command, teardown => channels.send_hid(mut rtc, command, teardown) }) {
             fail w.input_lost("generic hid output could not be queued; stopping to prevent stuck input", .HidOutputBlocked)
@@ -209,7 +213,7 @@ fn pump_hid_pending(runtime: hid.HidRuntime, mut session: hid.HidSession, mut co
     let _ = runtime.set_session_admission(mask, epoch)
     if mask != published_mask {
         for message in codec.set_rich_slot_mask(mask, timestamp_us) {
-            if channels.send_encoded(mut rtc, message) != .Sent { return false }
+            if channels.send_encoded(mut rtc, message, .Normal) != .Sent { return false }
         }
         published_mask = mask
     }

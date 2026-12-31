@@ -2,9 +2,15 @@
 namespace webrtc.sctp.proto
 
 pub const ACK_INTERVAL_MS: u64 = 200
-pub const RTO_INITIAL_MS: u64 = 3000
-pub const RTO_MIN_MS: u64 = 1000
-pub const RTO_MAX_MS: u64 = 60000
+
+/// How long a chunk waits for its answer before it is sent again, in milliseconds.
+@derive(Copy)
+pub struct RtoLimits { pub initial: u64, pub min: u64, pub max: u64 }
+
+/// The official GeForce NOW client's. Those of RFC 4960 hold up all input for seconds after a short dropout.
+pub const CLIENT_RTO: RtoLimits = RtoLimits { initial: 500, min: 300, max: 1000 }
+/// Those of RFC 4960. Only tests play the server, and there Rust has them too.
+pub const SERVER_RTO: RtoLimits = RtoLimits { initial: 3000, min: 1000, max: 60_000 }
 
 @derive(Copy, Eq)
 pub enum Timer { T1Init, T1Cookie, T2Shutdown, T3Rtx, Reconfig, Ack }
@@ -21,10 +27,11 @@ pub struct TimerTable {
     priv retrans: [u64; 6]
     /// The next expiry does not count towards the back-off.
     priv no_error_count: [bool; 6]
+    priv max_ms: u64
 }
 
-pub fn TimerTable.new() -> TimerTable {
-    TimerTable { at: [.None; 6], retrans: [0; 6], no_error_count: [false; 6] }
+pub fn TimerTable.new(max_ms: u64) -> TimerTable {
+    TimerTable { at: [.None; 6], retrans: [0; 6], no_error_count: [false; 6], max_ms }
 }
 
 pub fn TimerTable.next_timeout(t: TimerTable) -> Option<u64> {
@@ -39,9 +46,9 @@ pub fn TimerTable.start(mut t: TimerTable, timer: Timer, now: u64, interval_ms: 
     let ms = if timer == .Ack {
         interval_ms
     } else if t.retrans[i] < 31 {
-        std.num.min(interval_ms << t.retrans[i], RTO_MAX_MS)
+        std.num.min(interval_ms << t.retrans[i], t.max_ms)
     } else {
-        RTO_MAX_MS
+        t.max_ms
     }
     t.at[i] = .Some(webrtc.after(now, ms * webrtc.NS_PER_MS))
 }
@@ -76,9 +83,9 @@ pub fn TimerTable.take_expired(mut t: TimerTable, timer: Timer, now: u64) -> boo
 }
 
 @derive(Copy)
-pub struct RtoManager { priv srtt: u64, priv rttvar: f64, priv rto: u64 }
+pub struct RtoManager { priv limits: RtoLimits, priv srtt: u64, priv rttvar: f64, priv rto: u64 }
 
-pub fn RtoManager.new() -> RtoManager { RtoManager { srtt: 0, rttvar: 0.0, rto: RTO_INITIAL_MS } }
+pub fn RtoManager.new(limits: RtoLimits) -> RtoManager { RtoManager { limits, srtt: 0, rttvar: 0.0, rto: limits.initial } }
 
 pub fn RtoManager.rto(m: RtoManager) -> u64 { m.rto }
 
@@ -100,7 +107,7 @@ pub fn RtoManager.set_new_rtt(mut m: RtoManager, rtt: u64) -> u64 {
         m.rttvar = (6.0 * m.rttvar + 2.0 * diff.to_f64()) / 8.0
         m.srtt = (7 * m.srtt + rtt) / 8
     }
-    m.rto = std.num.min(std.num.max(m.srtt + (4.0 * m.rttvar).to_u64(), RTO_MIN_MS), RTO_MAX_MS)
+    m.rto = std.num.min(std.num.max(m.srtt + (4.0 * m.rttvar).to_u64(), m.limits.min), m.limits.max)
     m.srtt
 }
 

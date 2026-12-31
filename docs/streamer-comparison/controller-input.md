@@ -34,7 +34,9 @@ Bitmap. Native always sets both connected and Xbox bits for every slot.
 
 NVST. First gamepad also sends `device_descriptor(..., 3)` on control-reliable. Updates go `InputPartial` as `COMMAND_GAMEPAD` `0x020d`. The type-12 payload is sent as raw 38 bytes.
 
-`gamepad_command()` copies buttons, triggers, and sticks from the type-12 packet. It does not copy `controller_id` or the connected bitmap. The NVST body hardcodes inner index `0x03`. Multi-pad identity is not on that wire even though RTSP advertises `useMultipleGamepads:1`.
+`gamepad_command()` copies the whole type-12 packet, including `controller_id` and the connected bitmap, and puts the controller index in the `0x26` record together with a sequence number per controller.
+
+When the link cannot keep up, a waiting state is replaced by a newer one of the same controller, but only while the buttons are equal, so stick movement is merged and no press is lost. Sony HID reports are not merged. See [transport recovery](transport-recovery.md#input-under-loss).
 
 `INPUT_HAPTICS_ENABLED` is dropped. There is no `set_rumble` and no inbound rumble decode.
 
@@ -81,7 +83,5 @@ Qt launches with `OPENNOW_NATIVE_INPUT_OWNER=native`. SDL events become type 12.
 Keepalive is load-bearing. A quiet pad is not "nothing to send".
 
 Native Guide is local-only. Games that expect the Xbox Guide chord on the wire will not see it.
-
-NVST multi-pad SDP flags exist. The encoder still hardcodes player identity.
 
 `enableGyroscopeControls` is a dead setting in both UIs.

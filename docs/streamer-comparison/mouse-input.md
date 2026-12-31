@@ -52,9 +52,9 @@ After SDL toggles relative mode, OpenNOW posts `WM_APP+1` and re-registers the m
 
 Hidden cursor, type 0 id 0, plus focus. Grab on, relative mode on, cursor hidden. Raw Input sends type 7.
 
-Visible cursor. Grab off. SDL sends type 5, letterboxed into the stream viewport. Consecutive absolute samples replace the previous one. Relative samples are not merged.
+Visible cursor. Grab off. SDL sends type 5, letterboxed into the stream viewport. Consecutive absolute samples replace the previous one. Relative samples are not merged in this queue; the transport merges them when the link cannot keep up.
 
-Queue capacity 256. Host pump and NVST drain both use 250 µs. Drain takes up to 32 samples per tick. Motion uses unordered PR-SCTP, 300 ms lifetime, SID 6. Buttons and wheel use reliable control.
+Queue capacity 256. Host pump and NVST drain both use 250 µs. Drain takes up to 32 samples per tick. Motion uses unordered PR-SCTP, 300 ms lifetime, SID 6. Buttons and wheel use reliable control. The official client sends motion on reliable control too; [transport recovery](transport-recovery.md#input-under-loss) says why OpenNOW does not, and what happens to motion after a loss.
 
 There is no `ClipCursor`, `SetCursorPos`, `SPI_GETMOUSE`, `RIDEV_NOLEGACY`, or `RIDEV_CAPTUREMOUSE` in this crate.
 
@@ -108,7 +108,7 @@ NVST wrap is `COMMAND_REMOTE_INPUT` `0x0206`. Absolute encode injects flags `0x0
 4. **Foreground filter.** The embedded Windows capture binds Raw Input ownership to the Qt window and pauses capture while an overlay owns input. Official's async thread is also focus-scoped, but it restarts on window state 19 and resends alternate settings.
 5. **Binary cursor mode.** Official has visible-unlocked, visible-warped, and hidden-locked. OpenNOW has hidden versus visible. Custom bitmap id 0 stays visible.
 6. **Qt owns pointer state** while the embedded Raw Input controller owns relative motion. Official may keep lock inside `RawInputController`.
-7. **Drain stalls.** Encode and SCTP share the NVST event thread. A hitch batches then bursts. The 300 ms unordered lifetime exists because ordered PR-SCTP already felt like delayed catch-up.
+7. **Drain stalls.** Encode and SCTP share the NVST event thread. A hitch batches then bursts. Motion that SCTP cannot take yet is merged, so a burst is one move with the full distance. The 300 ms unordered lifetime exists because ordered PR-SCTP already felt like delayed catch-up.
 
 ## Where things live
 

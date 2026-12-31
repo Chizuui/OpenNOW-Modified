@@ -2,6 +2,7 @@
 //! `../input.blood` does the same with the Blood port and prints the same text.
 
 use crate::nvst_audio_jitter::{AudioJitterBuffer, AudioPacket};
+use crate::nvst_budget::WriteClass;
 use crate::nvst_cursor::{CursorCommand, NvstCursorCapture, valid_cursor_channel_message};
 use crate::nvst_input::*;
 use crate::nvst_input_delivery::{NvstInputDelivery, NvstInputDeliveryError};
@@ -42,7 +43,8 @@ struct Link<'a> {
 }
 
 impl Link<'_> {
-    fn send(&mut self, message: &NvstEncodedInput) -> NvstInputWrite {
+    /// A star marks what is sent as movement.
+    fn send(&mut self, message: &NvstEncodedInput, class: WriteClass) -> NvstInputWrite {
         self.writes += 1;
         let outcome = match self.pattern {
             0 => NvstInputWrite::Sent,
@@ -51,7 +53,7 @@ impl Link<'_> {
             2 => NvstInputWrite::Sent,
             _ => NvstInputWrite::Closed,
         };
-        write!(self.out, " {outcome:?}").unwrap();
+        write!(self.out, " {outcome:?}{}", if class == WriteClass::Motion { "*" } else { "" }).unwrap();
         list(std::slice::from_ref(message), self.out);
         outcome
     }
@@ -67,8 +69,8 @@ fn finish(result: Result<(), NvstInputDeliveryError>, delivery: &NvstInputDelive
     let s = delivery.snapshot();
     write!(
         out,
-        " [{} {} {} {} {} {}]",
-        s.pending_messages, s.pending_bytes, s.pending_text_messages, s.pending_text_bytes, s.deferred_writes, s.dropped_motion
+        " [{} {} {} {} {} {} {}]",
+        s.pending_messages, s.pending_bytes, s.pending_text_messages, s.pending_text_bytes, s.deferred_writes, s.dropped_motion, s.merged_motion
     )
     .unwrap();
 }
@@ -153,18 +155,18 @@ pub fn run(bytes: &[u8]) {
                         Err(error) => write!(out, " {error}").unwrap(),
                     }
                     let mut link = Link { pattern: arg, writes: 0, out: &mut out };
-                    let result = delivery.submit(&mut codec, data, time, |message| link.send(message));
+                    let result = delivery.submit(&mut codec, data, time, |message, class| link.send(message, class));
                     finish(result, &delivery, &mut out);
                 }
                 FLUSH => {
                     let mut link = Link { pattern: arg, writes: 0, out: &mut out };
-                    let result = delivery.flush(|message| link.send(message));
+                    let result = delivery.flush(|message, class| link.send(message, class));
                     finish(result, &delivery, &mut out);
                 }
                 PASTE => match slot.submit(data) {
                     Ok(text) => {
                         let mut link = Link { pattern: arg, writes: 0, out: &mut out };
-                        let result = delivery.submit_text(text, time, |message| link.send(message));
+                        let result = delivery.submit_text(text, time, |message, class| link.send(message, class));
                         finish(result, &delivery, &mut out);
                     }
                     Err(error) => write!(out, " {error:?}").unwrap(),

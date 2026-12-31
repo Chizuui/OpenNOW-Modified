@@ -47,6 +47,7 @@ use str0m::{
 
 use super::frame_stage_timing::FrameStageTimingsAccumulator;
 use super::nvst_bandwidth::{BandwidthEstimator, PacketBandwidthSample};
+use super::nvst_budget::WriteClass;
 use super::nvst_control::{
     FRAME_ACK_PAYLOAD_LEN, MAX_NACK_PACKET_COUNT, QOS_REPORT_INTERVAL, QosPacketSnapshot,
     QosReport, frame_ack, frame_invalidation_range, frame_pacing_report, idr_request, nack_v2,
@@ -6840,10 +6841,10 @@ fn send_nvst_captured_input(
     input_ready: &AtomicBool,
     event_sender: &Sender<NvstReceiveEvent>,
     idle_warning_active: &AtomicBool,
-    mut send: impl FnMut(&NvstEncodedInput) -> NvstInputWrite,
+    mut send: impl FnMut(&NvstEncodedInput, WriteClass) -> NvstInputWrite,
 ) -> bool {
-    let result = delivery.submit(codec, bytes, timestamp_us, |message| {
-        let outcome = send(message);
+    let result = delivery.submit(codec, bytes, timestamp_us, |message, class| {
+        let outcome = send(message, class);
         report_nvst_user_input(message, outcome, idle_warning_active, event_sender);
         outcome
     });
@@ -7523,7 +7524,10 @@ fn pump_hid_pending(
         let retirement = input_codec.set_rich_slot_mask(mask, timestamp_us);
         let mut failed = false;
         for message in &retirement {
-            if !channels.send_encoded(rtc, message).is_sent() {
+            if !channels
+                .send_encoded(rtc, message, WriteClass::Normal)
+                .is_sent()
+            {
                 failed = true;
                 break;
             }
@@ -7696,6 +7700,7 @@ fn run_nvst_webrtc_bundle(
     let mut input_state = NvstInputChannelState::default();
     let mut input_codec = NvstInputCodec::default();
     let mut input_delivery = NvstInputDelivery::default();
+    let mut peak_buffered_bytes = 0;
     let mut last_input_types = Vec::new();
     let mut mouse_motion_packets = 0_u64;
     let mut cursor_capture = NvstCursorCapture::default();
@@ -7771,23 +7776,24 @@ fn run_nvst_webrtc_bundle(
                     forward_optional(&event_sender, receiver.recover())
                 }
                 Ok(UdpReceiverCommand::SendText { text, timestamp_us }) => {
-                    let result = input_delivery.submit_text(text, timestamp_us, |message| {
-                        let outcome = if upstream_allowed
-                            && input_state.is_ready()
-                            && let Some(channels) = input_channels
-                        {
-                            input_state.send_encoded(channels, &mut rtc, message)
-                        } else {
-                            classify_nvst_unready_input(&mut rtc, input_channels, message)
-                        };
-                        report_nvst_user_input(
-                            message,
-                            outcome,
-                            &feedback.idle_warning_active,
-                            &event_sender,
-                        );
-                        outcome
-                    });
+                    let result =
+                        input_delivery.submit_text(text, timestamp_us, |message, class| {
+                            let outcome = if upstream_allowed
+                                && input_state.is_ready()
+                                && let Some(channels) = input_channels
+                            {
+                                input_state.send_encoded(channels, &mut rtc, message, class)
+                            } else {
+                                classify_nvst_unready_input(&mut rtc, input_channels, message)
+                            };
+                            report_nvst_user_input(
+                                message,
+                                outcome,
+                                &feedback.idle_warning_active,
+                                &event_sender,
+                            );
+                            outcome
+                        });
                     match result {
                         Ok(()) => {}
                         Err(NvstInputDeliveryError::Exhausted) => {
@@ -7871,7 +7877,7 @@ fn run_nvst_webrtc_bundle(
                             &input_ready,
                             &event_sender,
                             &feedback.idle_warning_active,
-                            |message| {
+                            |message, class| {
                                 if should_log {
                                     eprintln!(
                                         "NVST encoded input tx: route={:?} bytes={} raw={}",
@@ -7880,7 +7886,7 @@ fn run_nvst_webrtc_bundle(
                                         diagnostic_hex(&message.bytes, 128),
                                     );
                                 }
-                                input_state.send_encoded(channels, &mut rtc, message)
+                                input_state.send_encoded(channels, &mut rtc, message, class)
                             },
                         ) {
                             forward_optional(
@@ -7904,7 +7910,7 @@ fn run_nvst_webrtc_bundle(
                             &input_ready,
                             &event_sender,
                             &feedback.idle_warning_active,
-                            |message| {
+                            |message, _| {
                                 classify_nvst_unready_input(&mut rtc, input_channels, message)
                             },
                         ) {
@@ -7945,9 +7951,9 @@ fn run_nvst_webrtc_bundle(
         if upstream_allowed
             && let Some(channels) = input_channels
             && input_delivery
-                .flush(|message| {
+                .flush(|message, class| {
                     let outcome = if input_state.is_ready() {
-                        input_state.send_encoded(channels, &mut rtc, message)
+                        input_state.send_encoded(channels, &mut rtc, message, class)
                     } else {
                         classify_nvst_unready_input(&mut rtc, Some(channels), message)
                     };
@@ -7993,7 +7999,7 @@ fn run_nvst_webrtc_bundle(
         }
         if upstream_allowed
             && input_state.is_ready()
-            && input_delivery.is_empty()
+            && input_delivery.holds_only_motion()
             && let (Some(hid_runtime), Some(hid_session), Some(channels)) =
                 (hid_runtime.as_ref(), hid_session.as_mut(), input_channels)
         {
@@ -8002,6 +8008,7 @@ fn run_nvst_webrtc_bundle(
                 .as_micros()
                 .try_into()
                 .unwrap_or(u64::MAX);
+            let published_mask = hid_published_mask;
             if !pump_hid_pending(
                 hid_runtime,
                 hid_session,
@@ -8020,6 +8027,9 @@ fn run_nvst_webrtc_bundle(
                     receiver.stop(NvstStopCause::HidOutputBlocked),
                 );
                 break 'bundle;
+            }
+            if hid_published_mask != published_mask {
+                input_delivery.retire_gamepads(hid_published_mask);
             }
         }
         if upstream_allowed
@@ -8199,13 +8209,15 @@ fn run_nvst_webrtc_bundle(
                 "INFO",
                 "nvst-input",
                 &format!(
-                    "pendingMessages={} pendingBytes={} pendingTextMessages={} pendingTextBytes={} deferredWrites={} droppedMotion={}",
+                    "pendingMessages={} pendingBytes={} pendingTextMessages={} pendingTextBytes={} deferredWrites={} droppedMotion={} mergedMotion={} peakBufferedBytes={}",
                     input_stats.pending_messages,
                     input_stats.pending_bytes,
                     input_stats.pending_text_messages,
                     input_stats.pending_text_bytes,
                     input_stats.deferred_writes,
                     input_stats.dropped_motion,
+                    input_stats.merged_motion,
+                    std::mem::take(&mut peak_buffered_bytes),
                 ),
             );
             opennow_streamer_protocol::log::log_async(
@@ -8375,6 +8387,9 @@ fn run_nvst_webrtc_bundle(
                     ));
                 microphone_sequence += 1;
             }
+        }
+        if let Some(channels) = input_channels {
+            peak_buffered_bytes = peak_buffered_bytes.max(channels.buffered_total(&mut rtc));
         }
         let timeout = loop {
             match rtc.poll_output() {
@@ -9486,6 +9501,10 @@ fn forward_receive_event(
 }
 
 #[cfg(test)]
+#[path = "nvst_input_latency_tests.rs"]
+mod input_latency_tests;
+
+#[cfg(test)]
 mod tests {
     static PREFERRED_NVST_PORTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -9745,7 +9764,7 @@ mod tests {
     mod qos_tests {
         include!("nvst_qos_tests.rs");
     }
-    mod budget_tests {
+    pub(super) mod budget_tests {
         include!("nvst_budget_tests.rs");
     }
     mod server_control_tests {
@@ -9784,7 +9803,7 @@ mod tests {
                 &ready,
                 &events,
                 &AtomicBool::new(false),
-                |message| {
+                |message, _| {
                     writes += 1;
                     assert_eq!(
                         message.route,
@@ -9798,7 +9817,7 @@ mod tests {
             assert!(received.try_recv().is_err());
             let mut retry_writes = 0;
             delivery
-                .flush(|_| {
+                .flush(|_, _| {
                     retry_writes += 1;
                     NvstInputWrite::Sent
                 })
@@ -9824,7 +9843,7 @@ mod tests {
                 &ready,
                 &events,
                 &AtomicBool::new(false),
-                |_| {
+                |_, _| {
                     writes += 1;
                     NvstInputWrite::Deferred
                 },
@@ -9851,7 +9870,7 @@ mod tests {
             &ready,
             &events,
             &AtomicBool::new(false),
-            |_| NvstInputWrite::Closed,
+            |_, _| NvstInputWrite::Closed,
         ));
         assert!(matches!(
             result.try_recv().unwrap(),
@@ -9881,7 +9900,7 @@ mod tests {
             &ready,
             &events,
             &warning,
-            |_| {
+            |_, _| {
                 writes += 1;
                 NvstInputWrite::Sent
             },
@@ -9914,13 +9933,13 @@ mod tests {
             &ready,
             &events,
             &warning,
-            |_| NvstInputWrite::Deferred,
+            |_, _| NvstInputWrite::Deferred,
         ));
         assert!(result.try_recv().unwrap().is_ok());
         assert!(warning.load(Ordering::Acquire));
         assert!(received.try_recv().is_err());
         delivery
-            .flush(|message| {
+            .flush(|message, _| {
                 report_nvst_user_input(message, NvstInputWrite::Sent, &warning, &events);
                 NvstInputWrite::Sent
             })
@@ -9939,7 +9958,7 @@ mod tests {
             &ready,
             &events,
             &warning,
-            |_| NvstInputWrite::Sent,
+            |_, _| NvstInputWrite::Sent,
         ));
         assert!(received.try_recv().is_err());
     }
@@ -9965,7 +9984,7 @@ mod tests {
                 &ready,
                 &events,
                 &warning,
-                |_| NvstInputWrite::Sent,
+                |_, _| NvstInputWrite::Sent,
             ));
             assert!(warning.load(Ordering::Acquire));
             assert!(received.try_recv().is_err());
@@ -9990,7 +10009,7 @@ mod tests {
                 &ready,
                 &events,
                 &AtomicBool::new(false),
-                |_| NvstInputWrite::Deferred,
+                |_, _| NvstInputWrite::Deferred,
             ));
         }
         let (reply, result) = mpsc::sync_channel(1);
@@ -10003,7 +10022,7 @@ mod tests {
             &ready,
             &events,
             &AtomicBool::new(false),
-            |_| NvstInputWrite::Deferred,
+            |_, _| NvstInputWrite::Deferred,
         ));
         assert!(matches!(
             result.try_recv().unwrap(),
@@ -10031,7 +10050,7 @@ mod tests {
             &ready,
             &events,
             &AtomicBool::new(false),
-            |_| NvstInputWrite::Closed,
+            |_, _| NvstInputWrite::Closed,
         ));
         assert!(!ready.load(Ordering::Acquire));
         assert!(matches!(
@@ -10053,7 +10072,7 @@ mod tests {
             &ready,
             &events,
             &AtomicBool::new(false),
-            |_| panic!("malformed input must not reach the channel"),
+            |_, _| panic!("malformed input must not reach the channel"),
         ));
         assert!(!ready.load(Ordering::Acquire));
         assert!(matches!(
@@ -10084,7 +10103,7 @@ mod tests {
             &ready,
             &events,
             &AtomicBool::new(false),
-            |_| {
+            |_, _| {
                 writes += 1;
                 if writes == 1 {
                     NvstInputWrite::Sent
@@ -10098,7 +10117,7 @@ mod tests {
         assert!(received.try_recv().is_err());
         let mut retried = Vec::new();
         delivery
-            .flush(|message| {
+            .flush(|message, _| {
                 retried.push(message.clone());
                 NvstInputWrite::Sent
             })
@@ -10135,7 +10154,7 @@ mod tests {
             &ready,
             &events,
             &AtomicBool::new(false),
-            |_| panic!("invalid batch must not reach the channel"),
+            |_, _| panic!("invalid batch must not reach the channel"),
         ));
         assert!(!ready.load(Ordering::Acquire));
         assert!(matches!(

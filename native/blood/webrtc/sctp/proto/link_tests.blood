@@ -270,6 +270,8 @@ test "a lost message past its lifetime is not sent again" {
 
 test "messages that waited past their lifetime are not sent and hold nothing up" {
     let l = connected(3)?
+    // The timer comes later than the lifetime ends, so that only the lifetime counts.
+    l.sides[CLIENT].a.rto = RtoManager.new(SERVER_RTO)
     l.sides[CLIENT].a.set_reliability(3, true, .Timed, 300)?
     l.sides[CLIENT].a.open_stream(5)?
     // More than the congestion window lets out, so some are lost and the others wait.
@@ -505,7 +507,7 @@ test "congestion avoidance" {
     let a = l.sides[CLIENT].a.cwnd
     assert !l.sides[CLIENT].a.in_fast_recovery && a > l.sides[CLIENT].a.ssthresh
     assert l.sides[CLIENT].a.ssthresh >= RECEIVE_BUFFER
-    assert l.now - since < RTO_MIN_MS * MS
+    assert l.now - since < CLIENT_RTO.min * MS
 }
 
 test "a slow reader" {
@@ -541,14 +543,52 @@ test "one packet is acknowledged after 200 ms" {
     assert read_numbered(mut l, 6, 1000)? == .Some(0)
 }
 
+/// Loses the packet that the client sends when its next timer expires. Returns how long that took.
+priv fn lose_repetition(mut l: Link) -> u64 {
+    let since = l.now
+    l.now = l.sides[CLIENT].a.poll_timeout() ?? 0
+    drive(mut l, CLIENT)
+    assert !l.sides[SERVER].inbound.is_empty()
+    l.sides[SERVER].inbound.clear()
+    l.now - since
+}
+
+test "a client sends a lost packet again within half a second and then at least every second" {
+    let l = connected_over(6, 10 * MS)?
+    // In pairs, which are acknowledged at once.
+    for i in 0u32..80 {
+        write_numbered(mut l, 6, i, 1000)?
+        if i % 2 == 0 { continue }
+        settle(mut l)
+        assert read_numbered(mut l, 6, 1000)? == .Some(i - 1) && read_numbered(mut l, 6, 1000)? == .Some(i)
+    }
+    write_numbered(mut l, 6, 80, 1000)?
+    lose(mut l)
+    let first = lose_repetition(mut l)
+    assert first >= 300 * MS && first <= 500 * MS
+    assert lose_repetition(mut l) == 2 * first
+    for _ in 0u64..3 { assert lose_repetition(mut l) == 1000 * MS }
+    settle(mut l)
+    assert read_numbered(mut l, 6, 1000)? == .Some(80)
+}
+
+test "a client keeps its timers when the server starts again" {
+    let l = connected(3)?
+    l.sides[CLIENT].a.fresh = .Some(spare(5))
+    l.sides[SERVER] = link_side(true, 9, l.now)
+    settle(mut l)
+    assert l.sides[CLIENT].a.peer_verification_tag == 9
+    assert l.sides[CLIENT].a.rto.limits.max == CLIENT_RTO.max && l.sides[CLIENT].a.rto.rto() <= CLIENT_RTO.initial
+}
+
 test "regular acknowledgements do not put off a retransmission for ever" {
-    let l = connected_over(6, 500 * MS)?
+    let l = connected_over(6, 200 * MS)?
     for i in 0u32..20 {
         write_numbered(mut l, 6, i, 1000)?
         if i >= 5 && i < 10 { lose(mut l) }
         drive(mut l, CLIENT)
         drive(mut l, SERVER)
-        l.now += 500 * MS
+        l.now += 200 * MS
     }
     drive(mut l, CLIENT)
     drive(mut l, SERVER)

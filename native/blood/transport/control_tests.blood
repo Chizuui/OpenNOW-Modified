@@ -145,6 +145,12 @@ test "write admission keeps the teardown reservation free" {
     assert admit_write(0xffff_ffff_ffff_ffff, 1, .Teardown) == .OverBudget
 }
 
+test "movement stops far before everything else" {
+    assert admit_write(MOTION_BUDGET - 44, 44, .Motion) == .Admitted
+    assert admit_write(MOTION_BUDGET - 43, 44, .Motion) == .OverBudget
+    assert admit_write(MOTION_BUDGET, 44, .Normal) == .Admitted
+}
+
 priv const MS: u64 = 1_000_000
 
 priv fn observe_packet(mut e: BandwidthEstimator, frame_number: u32, sequence: u32, timestamp: u32, bytes: u64, started: bool, ended: bool, received_at: u64) {

@@ -80,8 +80,10 @@ Do not commit raw official traces; they contain ICE credentials and session data
     rejected with nonterminal `text-input-error` retry feedback, not silently
     dropped or recorded as a stream failure.
     The 10-second `nvst-input` snapshot reports `pendingMessages`, `pendingBytes`,
-    and saturating `deferredWrites` and `droppedMotion` counters without logging
-    each temporary rejection.
+    and saturating `deferredWrites`, `droppedMotion` and `mergedMotion` counters
+    without logging each temporary rejection. `peakBufferedBytes` is the most that
+    SCTP held since the previous snapshot; far above 4096 means that something other
+    than motion is waiting behind a loss.
 11. `transport nvst-transport-stopped`: the error message carries the worker's
     typed stop cause (`cause=socket operation=<leg-operation> kind=<ErrorKind>
     os_code=<n>`, `cause=webrtc operation=<poll-output|timer|receive>

@@ -121,6 +121,7 @@ priv fn BundleLoop.step(mut b: BundleLoop, mut w: ReceiverWorker, send_keepalive
     if gate.allowed && gate.channels is .Some(channels) { b.reports.send_control_reports(w, channels, mut b.rtc, now) }
     if b.reports.stats_due(now) {
         b.reports.log_stats(w, b.receiver, b.input.delivery.snapshot(), "local_port=${b.local_port} peer_port=${b.peer.port()} inbound=${b.inbound} outbound=${b.outbound} pings=${b.keepalive.pings_sent} keepalive_deferred=${b.keepalive.deferred_total} ${b.readiness()}", now)
+        b.reports.peak_buffered = 0
     }
     if gate.allowed && gate.channels is .Some(channels) {
         b.reports.send_receiver_report(w, channels, mut b.rtc, now)
@@ -129,6 +130,7 @@ priv fn BundleLoop.step(mut b: BundleLoop, mut w: ReceiverWorker, send_keepalive
     }
     b.reports.request_keyframe(w, gate, mut b.rtc, now)
     b.send_microphone(w)
+    if gate.channels is .Some(channels) { b.reports.peak_buffered = std.num.max(b.reports.peak_buffered, channels.buffered_total(b.rtc)) }
     let next = b.poll_rtc(w)?
     b.play_audio(w)?
     if b.wait_for_datagram(mut w, next)? { b.check_video(w)? }

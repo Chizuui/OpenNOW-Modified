@@ -7,7 +7,7 @@ use str0m::net::Receive;
 use str0m::{Candidate, Input, Output};
 
 use crate::nvst_budget::{
-    NORMAL_BUDGET, TEARDOWN_RESERVE, TEXT_BATCH_GUARD, TRANSPORT_AGGREGATE_CAPACITY, WriteClass,
+    MOTION_BUDGET, NORMAL_BUDGET, TEARDOWN_RESERVE, TEXT_BATCH_GUARD, TRANSPORT_AGGREGATE_CAPACITY, WriteClass,
     admit_write,
 };
 use crate::nvst_input::{
@@ -38,7 +38,7 @@ fn exchange(local: &mut Rtc, remote: &mut Rtc, now: Instant) {
     }
 }
 
-pub(super) fn connect_bundle_pair() -> (Rtc, Rtc, NvstInputChannels, NvstInputChannels) {
+pub(in crate::nvst) fn connect_bundle_pair() -> (Rtc, Rtc, NvstInputChannels, NvstInputChannels) {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let mut local = create_nvst_bundle_rtc(&socket).unwrap();
     let mut remote = create_nvst_bundle_rtc(&socket).unwrap();
@@ -107,7 +107,7 @@ fn encoded_input_classifies_open_full_and_closed_channels() {
         meaningful: true,
     };
     assert_eq!(
-        channels.send_encoded(&mut local, &message),
+        channels.send_encoded(&mut local, &message, WriteClass::Normal),
         NvstInputWrite::Sent
     );
     while channels.send_control(&mut local, &[1; 1024]) {}
@@ -118,20 +118,55 @@ fn encoded_input_classifies_open_full_and_closed_channels() {
                 route: NvstInputRoute::ControlReliable,
                 bytes: vec![1; 1024],
                 meaningful: true,
-            }
+            },
+            WriteClass::Normal,
         ),
         NvstInputWrite::Deferred,
     );
     local.disconnect();
     assert_eq!(
-        channels.send_encoded(&mut local, &message),
+        channels.send_encoded(&mut local, &message, WriteClass::Normal),
         NvstInputWrite::Closed
     );
     let mut unestablished = Rtc::new(Instant::now());
     let unopened = NvstInputChannels::create(&mut unestablished, true);
     assert_eq!(
-        unopened.send_encoded(&mut unestablished, &message),
+        unopened.send_encoded(&mut unestablished, &message, WriteClass::Normal),
         NvstInputWrite::Closed
+    );
+}
+
+#[test]
+fn only_motion_waits_at_the_motion_budget() {
+    let (mut local, _remote, channels, _) = connect_bundle_pair();
+    let mut motion = vec![0; 22];
+    motion[..4].copy_from_slice(&7_u32.to_le_bytes());
+    let mut gamepad = vec![0; 38];
+    gamepad[..4].copy_from_slice(&12_u32.to_le_bytes());
+    gamepad[8..10].copy_from_slice(&1_u16.to_le_bytes());
+    let mut codec = NvstInputCodec::default();
+    let mut messages = codec.encode(&motion, 1).unwrap();
+    messages.extend(codec.encode(&gamepad, 1).unwrap());
+    let (motion, others): (Vec<_>, Vec<_>) = messages
+        .into_iter()
+        .partition(|message| message.motion_source().is_some());
+    assert_eq!((motion.len(), others.len()), (2, 1));
+
+    let state = &motion[1];
+    while channels.send_encoded(&mut local, state, WriteClass::Motion) == NvstInputWrite::Sent {}
+    let buffered = channels.buffered_total(&mut local);
+    assert!((MOTION_BUDGET - state.bytes.len()..=MOTION_BUDGET).contains(&buffered));
+    assert_eq!(
+        channels.send_encoded(&mut local, &others[0], WriteClass::Normal),
+        NvstInputWrite::Sent
+    );
+    for command in sony_teardown_commands() {
+        assert!(channels.send_control(&mut local, &command));
+    }
+    assert!(channels.send_partial_control(&mut local, &[0; 32]));
+    assert_eq!(
+        channels.send_encoded(&mut local, state, WriteClass::Motion),
+        NvstInputWrite::Deferred
     );
 }
 
@@ -174,8 +209,8 @@ fn typed_unicode_wire_success_clears_idle_warning_but_cancelled_text_does_not() 
     let warning = AtomicBool::new(true);
     let (events, received) = mpsc::channel();
     let mut delivery = NvstInputDelivery::default();
-    delivery.submit_text(text.clone(), 1, |message| {
-        let outcome = channels.send_encoded(&mut local, message);
+    delivery.submit_text(text.clone(), 1, |message, class| {
+        let outcome = channels.send_encoded(&mut local, message, class);
         report_nvst_user_input(message, outcome, &warning, &events);
         outcome
     }).unwrap();
@@ -187,7 +222,7 @@ fn typed_unicode_wire_success_clears_idle_warning_but_cancelled_text_does_not() 
     assert!(received.try_recv().is_err());
     warning.store(true, Ordering::Release);
     slot.cancel();
-    delivery.submit_text(text.clone(), 1, |_| panic!("cancelled text must not write")).unwrap();
+    delivery.submit_text(text.clone(), 1, |_, _| panic!("cancelled text must not write")).unwrap();
     assert!(warning.load(Ordering::Acquire));
 }
 
@@ -240,7 +275,8 @@ fn actual_writers_reserve_teardown_capacity_under_a_normal_flood() {
                 route: NvstInputRoute::ControlReliable,
                 bytes: vec![0_u8; report_command.len()],
                 meaningful: true,
-            }
+            },
+            WriteClass::Normal,
         ),
         NvstInputWrite::Deferred,
         "reliable encoded input must be normal traffic"

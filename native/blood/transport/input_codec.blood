@@ -75,6 +75,41 @@ pub struct NvstEncodedInput {
     pub meaningful: bool
 }
 
+/// Mouse movement or a whole gamepad state, which newer ones can stand in for until it is sent. Only these
+/// leave the reliable channel.
+fn NvstEncodedInput.is_motion(m: NvstEncodedInput) -> bool { m.route != .ControlReliable }
+
+/// Whether both are movement of the same thing: the mouse, or one gamepad.
+fn NvstEncodedInput.same_motion(a: NvstEncodedInput, b: NvstEncodedInput) -> bool {
+    a.is_motion() && a.route == b.route && (a.route == .ControlPartial || a.bytes[14] == b.bytes[14])
+}
+
+/// Takes in `newer`, movement of the same thing. False if that would lose distance or a button change.
+fn NvstEncodedInput.merge(mut m: NvstEncodedInput, newer: NvstEncodedInput) -> bool {
+    let old = m.bytes.view_of()
+    let new = newer.bytes.view_of()
+    if old.len() != new.len() { return false }
+    if m.route == .InputPartial {
+        // Which gamepads are connected, and the buttons.
+        if !old[28..30].eq(new[28..30]) || !old[32..34].eq(new[32..34]) { return false }
+        m.bytes = newer.bytes.clone()
+        return true
+    }
+    // The kind of movement before the position, and the flags and viewport behind it.
+    if !old[0..20].eq(new[0..20]) || !old[24..36].eq(new[24..36]) { return false }
+    if std.bytes.load_u32_le(new, 16) != INPUT_MOUSE_RELATIVE {
+        m.bytes = newer.bytes.clone()
+        return true
+    }
+    let x = std.bytes.load_i16_be(old, 20).to_i32() + std.bytes.load_i16_be(new, 20).to_i32()
+    let y = std.bytes.load_i16_be(old, 22).to_i32() + std.bytes.load_i16_be(new, 22).to_i32()
+    if x != x.to_i16().to_i32() || y != y.to_i16().to_i32() { return false }
+    m.bytes = newer.bytes.clone()
+    m.bytes.put_u16_be(20, x.to_u16())
+    m.bytes.put_u16_be(22, y.to_u16())
+    true
+}
+
 @derive(Copy, Eq, Show)
 pub enum NvstInputWrite { Sent, Deferred, Closed }
 

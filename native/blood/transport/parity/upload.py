@@ -8,7 +8,8 @@ usage: upload.py NAME=PROGRAM [NAME=PROGRAM ...] [--seeds N ...] [--seconds N] [
 
 Every row is the worst of its seeds, except for the counts, which are their sum:
   dropped     movements the client threw away, because too much was waiting
-  not sent    movements that never arrived for any reason, an outage included
+  merged      movements that went out as part of a later one
+  not sent    movements that never arrived for any other reason, an outage included
   late        movements that arrived more than 300 ms after they were made, their lifetime
   gap         the longest time without any input at the server
   release     how long the release of a key took, at the 99th percentile and at worst
@@ -48,14 +49,14 @@ def main():
             for name, program in programs
         }
         results = {key: [job.result() for job in runs] for key, runs in jobs.items()}
-    print("| Mouse | Loss | Outage | Round trip | Program | Dropped | Not sent | Late | Gap ms | Release p99 / max ms | Ended early |")
-    print("|---|---|---|---|---|---|---|---|---|---|---|---|")
+    print("| Mouse | Loss | Outage | Round trip | Program | Dropped | Merged | Not sent | Late | Gap ms | Release p99 / max ms | Ended early |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for ((hertz, loss, outage, round_trip), name), runs in results.items():
         total = lambda key: sum(run[key] for run in runs)
         worst = lambda key: max(run[key] for run in runs)
         ended = [run["ended"] for run in runs if run["ended"] != "-"]
         print(
-            f"| {hertz} Hz | {loss / 1000:g}% | {outage} ms | {round_trip} ms | {name} | {total('dropped')} of {total('moves')} | {total('moves') - total('arrived')} | {total('late')}"
+            f"| {hertz} Hz | {loss / 1000:g}% | {outage} ms | {round_trip} ms | {name} | {total('dropped')} of {total('moves')} | {total('merged')} | {total('moves') - total('merged') - total('arrived')} | {total('late')}"
             f" | {worst('longest_gap_ms')} | {worst('release_p99_ms')} / {worst('release_max_ms')} | {', '.join(ended) or 'no'} |"
         )
     if options.json:

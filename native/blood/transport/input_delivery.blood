@@ -1,5 +1,6 @@
-/// Sends encoded input in order. Pointer movement is dropped when it cannot go out at once; keys,
-/// buttons and text wait in a bounded queue, so a release is never lost behind its press.
+/// Sends encoded input in order. What cannot go out at once waits in a bounded queue. Movement is merged
+/// there, so that it neither piles up nor gets lost; keys, buttons and text wait one by one, so a release
+/// is never lost behind its press.
 namespace transport
 
 const PENDING_INPUT_MESSAGES: u64 = 256
@@ -23,6 +24,7 @@ pub struct NvstInputDeliverySnapshot {
     pub pending_text_bytes: u64 = 0
     pub deferred_writes: u64 = 0
     pub dropped_motion: u64 = 0
+    pub merged_motion: u64 = 0
 }
 
 pub linear struct NvstInputDelivery {
@@ -58,43 +60,81 @@ pub fn NvstInputDelivery.take_neutral_input(mut d: NvstInputDelivery, timestamp_
 pub fn NvstInputDelivery.snapshot(d: NvstInputDelivery) -> NvstInputDeliverySnapshot { d.counts }
 pub fn NvstInputDelivery.is_empty(d: NvstInputDelivery) -> bool { d.pending.is_empty() }
 
-pub fn NvstInputDelivery.submit(mut d: NvstInputDelivery, mut codec: NvstInputCodec, bytes: [u8], timestamp_us: u64, send: |NvstEncodedInput| -> NvstInputWrite) fails { NvstInputDeliveryError } {
+/// No key, button or text waits.
+fn NvstInputDelivery.holds_only_motion(d: NvstInputDelivery) -> bool {
+    for at in 0..d.pending.len() { if d.pending.get(at) is .Some(waiting) && !waiting.message.is_motion() { return false } }
+    true
+}
+
+/// Forgets the unsent states of the gamepads in `slots`, whose controllers are passed through whole now.
+/// After the server was told that a gamepad left, its state would bring it back.
+fn NvstInputDelivery.retire_gamepads(mut d: NvstInputDelivery, slots: u16) {
+    for _ in 0..d.pending.len() {
+        let .Some(waiting) = d.pending.pop_front() else { return }
+        if waiting.message.route == .InputPartial && slots & (1u16 << waiting.message.bytes[14].to_u16()) != 0 {
+            d.counts.pending_messages -= 1
+            d.counts.pending_bytes -= waiting.message.bytes.len()
+        } else { d.pending.push_back(move waiting) }
+    }
+}
+
+priv fn NvstInputDelivery.has_room(d: NvstInputDelivery, messages: u64, bytes: u64) -> bool {
+    d.counts.pending_messages + messages <= PENDING_INPUT_MESSAGES && d.counts.pending_bytes + bytes <= PENDING_INPUT_BYTES
+}
+
+priv fn NvstInputDelivery.push(mut d: NvstInputDelivery, move message: NvstEncodedInput) {
+    d.counts.pending_messages += 1
+    d.counts.pending_bytes += message.bytes.len()
+    d.pending.push_back(PendingInput { message: move message, text: false })
+}
+
+/// Merges `message` into the last movement of the same thing, but never past a key, button or text.
+priv fn NvstInputDelivery.merge(mut d: NvstInputDelivery, message: NvstEncodedInput) -> bool {
+    let .Some(last) = d.pending.pop_back() else { return false }
+    let merged = if last.message.same_motion(message) { last.message.merge(message) } else { last.message.is_motion() && d.merge(message) }
+    d.pending.push_back(move last)
+    merged
+}
+
+/// Puts the state of a gamepad in place of the last one that waits, wherever that is.
+priv fn NvstInputDelivery.replace_state(mut d: NvstInputDelivery, message: NvstEncodedInput) -> bool {
+    let .Some(last) = d.pending.pop_back() else { return false }
+    let replaced = last.message.same_motion(message)
+    if replaced { last.message = message.clone() } else { replaced = d.replace_state(message) }
+    d.pending.push_back(move last)
+    replaced
+}
+
+/// Movement never ends the session: with the queue full it is dropped. A gamepad keeps its newest state even
+/// then, or a button could stay pressed. Without an older one to replace that is one message too many.
+priv fn NvstInputDelivery.hold(mut d: NvstInputDelivery, move message: NvstEncodedInput) {
+    if d.merge(message) {
+        d.counts.merged_motion = d.counts.merged_motion.saturating_add(1)
+    } else if d.has_room(1, message.bytes.len()) || (message.route == .InputPartial && !d.replace_state(message)) {
+        d.push(move message)
+    } else {
+        d.counts.dropped_motion = d.counts.dropped_motion.saturating_add(1)
+    }
+}
+
+pub fn NvstInputDelivery.submit(mut d: NvstInputDelivery, mut codec: NvstInputCodec, bytes: [u8], timestamp_us: u64, send: |NvstEncodedInput, WriteClass| -> NvstInputWrite) fails { NvstInputDeliveryError } {
     d.flush(send)?
     let before = codec
     let messages = try { codec.encode(bytes, timestamp_us)? } catch { error => {
         codec = before
         fail .Encoding(move error)
     } }
-    if input_is_motion(bytes) {
-        if !d.pending.is_empty() {
-            d.counts.dropped_motion = d.counts.dropped_motion.saturating_add(messages.len())
-            return
-        }
-        for message in messages {
-            match send(message) {
-                .Sent => {}
-                .Deferred => {
-                    d.counts.deferred_writes = d.counts.deferred_writes.saturating_add(1)
-                    d.counts.dropped_motion = d.counts.dropped_motion.saturating_add(1)
-                }
-                .Closed => { fail .Closed }
-            }
-        }
-        return
-    }
     let total: u64 = 0
     for message in messages { total += message.bytes.len() }
-    if d.counts.pending_messages + messages.len() > PENDING_INPUT_MESSAGES || d.counts.pending_bytes + total > PENDING_INPUT_BYTES {
+    if messages.any({ m => !m.is_motion() }) && !d.has_room(messages.len(), total) {
         codec = before
         fail .Exhausted
     }
-    d.counts.pending_bytes += total
-    d.counts.pending_messages += messages.len()
-    for message in move messages { d.pending.push_back(PendingInput { message: move message, text: false }) }
+    for message in move messages { if message.is_motion() { d.hold(move message) } else { d.push(move message) } }
     d.flush(send)?
 }
 
-pub fn NvstInputDelivery.submit_text(mut d: NvstInputDelivery, move text: protocol.text_input.UnicodeText, timestamp_us: u64, send: |NvstEncodedInput| -> NvstInputWrite) fails { NvstInputDeliveryError } {
+pub fn NvstInputDelivery.submit_text(mut d: NvstInputDelivery, move text: protocol.text_input.UnicodeText, timestamp_us: u64, send: |NvstEncodedInput, WriteClass| -> NvstInputWrite) fails { NvstInputDeliveryError } {
     match move (try d.flush(send)) {
         .Ok(_) => {}
         .Err(error) => {
@@ -129,8 +169,9 @@ priv fn NvstInputDelivery.paste_is_cancelled(d: NvstInputDelivery) -> bool {
 }
 
 /// Sends what is waiting until the transport takes no more. A cancelled paste is dropped once its
-/// turn comes; the pieces already sent are not repeated.
-pub fn NvstInputDelivery.flush(mut d: NvstInputDelivery, send: |NvstEncodedInput| -> NvstInputWrite) fails { NvstInputDeliveryError } {
+/// turn comes; the pieces already sent are not repeated. A key takes the movement before it along, so
+/// that a click lands where it was aimed; only movement with no key behind it is limited.
+pub fn NvstInputDelivery.flush(mut d: NvstInputDelivery, send: |NvstEncodedInput, WriteClass| -> NvstInputWrite) fails { NvstInputDeliveryError } {
     loop {
         let .Some(front) = d.pending.front() else { return }
         let text = front.text
@@ -141,7 +182,7 @@ pub fn NvstInputDelivery.flush(mut d: NvstInputDelivery, send: |NvstEncodedInput
             d.end_paste()
             continue
         }
-        match send(front.message) {
+        match send(front.message, if d.holds_only_motion() { .Motion } else { .Normal }) {
             .Sent => {}
             .Deferred => {
                 d.counts.deferred_writes = d.counts.deferred_writes.saturating_add(1)

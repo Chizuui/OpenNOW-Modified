@@ -24,7 +24,7 @@ priv fn encoded_once(packet: [u8], timestamp_us: u64) -> Vec<NvstEncodedInput> f
 /// Sends everything waiting and returns it.
 priv fn drained(mut d: NvstInputDelivery) -> Vec<NvstEncodedInput> fails { NvstInputDeliveryError } {
     let sent: Vec<NvstEncodedInput> = []
-    d.flush({ m => sent.push(m.clone()); .Sent })?
+    d.flush({ m, _ => sent.push(m.clone()); .Sent })?
     sent
 }
 
@@ -32,7 +32,7 @@ test "shutdown neutralizes sent gamepad state over reliable control" {
     let d = NvstInputDelivery.new()
     defer d.release()
     let codec = NvstInputCodec {}
-    d.submit(mut codec, one_pad(), 0, { _ => .Sent })?
+    d.submit(mut codec, one_pad(), 0, { _, _ => .Sent })?
     let neutral = d.take_neutral_input(42)
     assert neutral.len() == 2
     for message in neutral { assert message.route == .ControlReliable }
@@ -48,15 +48,15 @@ test "neutralization uses successful writes not deferred releases or presses" {
     let codec = NvstInputCodec {}
     let press = key_event(true, 65)
     let release = key_event(false, 65)
-    d.submit(mut codec, press, 0, { _ => .Sent })?
-    d.submit(mut codec, release, 0, { _ => .Deferred })?
+    d.submit(mut codec, press, 0, { _, _ => .Sent })?
+    d.submit(mut codec, release, 0, { _, _ => .Deferred })?
     assert d.take_neutral_input(0) == encoded_once(release, 0)?
     assert d.is_empty()
     assert d.take_neutral_input(0).is_empty()
-    d.submit(mut codec, press, 0, { _ => .Deferred })?
+    d.submit(mut codec, press, 0, { _, _ => .Deferred })?
     assert d.take_neutral_input(0).is_empty()
-    d.submit(mut codec, press, 0, { _ => .Sent })?
-    d.submit(mut codec, release, 0, { _ => .Sent })?
+    d.submit(mut codec, press, 0, { _, _ => .Sent })?
+    d.submit(mut codec, release, 0, { _, _ => .Sent })?
     assert d.take_neutral_input(0).is_empty()
 }
 
@@ -66,11 +66,11 @@ test "releases wait behind deferred presses and successful prefixes are not repl
     let codec = NvstInputCodec {}
     let expected = encoded_once(key_event(true, 0), 1)?
     expected.append_move(encoded_once(key_event(false, 0), 2)?)
-    d.submit(mut codec, key_event(true, 0), 1, { _ => .Deferred })?
-    d.submit(mut codec, key_event(false, 0), 2, { _ => .Deferred })?
+    d.submit(mut codec, key_event(true, 0), 1, { _, _ => .Deferred })?
+    d.submit(mut codec, key_event(false, 0), 2, { _, _ => .Deferred })?
     assert d.pending.len() == 2
     let sent: Vec<NvstEncodedInput> = []
-    d.flush({ m => if sent.is_empty() { sent.push(m.clone()); .Sent } else { .Deferred } })?
+    d.flush({ m, _ => if sent.is_empty() { sent.push(m.clone()); .Sent } else { .Deferred } })?
     assert d.pending.len() == 1
     sent.append_move(drained(mut d)?)
     assert drained(mut d)?.is_empty()
@@ -82,8 +82,8 @@ test "repeated rejections keep streaming until the bounded queue is exhausted" {
     let d = NvstInputDelivery.new()
     defer d.release()
     let codec = NvstInputCodec {}
-    for _ in 0..PENDING_INPUT_MESSAGES { d.submit(mut codec, key_event(false, 0), 1, { _ => .Deferred })? }
-    assert (try d.submit(mut codec, key_event(false, 0), 1, { _ => .Deferred })) == .Err(.Exhausted)
+    for _ in 0..PENDING_INPUT_MESSAGES { d.submit(mut codec, key_event(false, 0), 1, { _, _ => .Deferred })? }
+    assert (try d.submit(mut codec, key_event(false, 0), 1, { _, _ => .Deferred })) == .Err(.Exhausted)
     assert d.pending.len() == PENDING_INPUT_MESSAGES
     assert d.snapshot().pending_bytes <= PENDING_INPUT_BYTES
 }
@@ -92,10 +92,10 @@ test "encoded batch admission is atomic and rejected codec state is restored" {
     let d = NvstInputDelivery.new()
     defer d.release()
     let codec = NvstInputCodec {}
-    for _ in 0..PENDING_INPUT_MESSAGES - 1 { d.submit(mut codec, key_event(false, 0), 1, { _ => .Deferred })? }
+    for _ in 0..PENDING_INPUT_MESSAGES - 1 { d.submit(mut codec, key_event(false, 0), 1, { _, _ => .Deferred })? }
     let expected = encoded_once(one_pad(), 1)?
     assert expected.len() == 2
-    assert (try d.submit(mut codec, one_pad(), 1, { _ => .Deferred })) == .Err(.Exhausted)
+    assert (try d.submit(mut codec, one_pad(), 1, { _, _ => .Deferred })) == .Err(.Exhausted)
     assert d.pending.len() == PENDING_INPUT_MESSAGES - 1
     assert codec.encode(one_pad(), 1)? == expected
 }
@@ -109,7 +109,7 @@ test "byte capacity rejects a batch before any write" {
     d.counts.pending_messages = 1
     d.counts.pending_bytes = PENDING_INPUT_BYTES - 1
     let writes: u64 = 0
-    let result = try d.submit(mut codec, key_event(false, 0), 1, { m =>
+    let result = try d.submit(mut codec, key_event(false, 0), 1, { m, _ =>
         writes += 1
         assert m.bytes.len() == PENDING_INPUT_BYTES - 1
         .Deferred
@@ -120,62 +120,171 @@ test "byte capacity rejects a batch before any write" {
     assert d.snapshot().pending_bytes == PENDING_INPUT_BYTES - 1
 }
 
-test "motion is dropped instead of accumulating or overtaking pending discrete input" {
+priv fn moved(x: i16, y: i16, timestamp_us: u64) -> Vec<u8> {
+    let packet = input_event(INPUT_MOUSE_RELATIVE, 22)
+    packet.put_u16_be(4, x.to_u16())
+    packet.put_u16_be(6, y.to_u16())
+    packet.put_u64_be(14, timestamp_us)
+    packet
+}
+
+priv fn pointed(x: u16, width: u16) -> Vec<u8> {
+    let packet = input_event(INPUT_MOUSE_ABSOLUTE, 26)
+    packet.put_u16_be(4, x)
+    packet.put_u16_be(10, width)
+    packet
+}
+
+/// A state of one of two gamepads that are both connected.
+priv fn pad_state(slot: u16, buttons: u16, stick: u16) -> Vec<u8> {
+    let packet = input_event(INPUT_GAMEPAD, 38)
+    packet.put_u16_le(6, slot)
+    packet.put_u16_le(8, 0x0303)
+    packet.put_u16_le(12, buttons)
+    packet.put_u16_le(16, stick)
+    packet
+}
+
+/// A codec that has told the server about both gamepads.
+priv fn paired_codec() -> NvstInputCodec fails { NvstInputCodecError } {
+    let codec = NvstInputCodec {}
+    let _ = codec.encode(pad_state(0, 0, 0), 1)?
+    codec
+}
+
+/// Submits `packets` while nothing can go out. Returns what goes out afterwards, and whether as movement.
+priv fn held(mut d: NvstInputDelivery, mut codec: NvstInputCodec, packets: [Vec<u8>]) -> Vec<(Vec<u8>, bool)> fails { NvstInputDeliveryError } {
+    for packet in packets { d.submit(mut codec, packet, 1, { _, _ => .Deferred })? }
+    let sent: Vec<(Vec<u8>, bool)> = []
+    d.flush({ m, class => sent.push((m.bytes.clone(), class == .Motion)); .Sent })?
+    assert d.is_empty() && d.snapshot().pending_messages == 0 && d.snapshot().pending_bytes == 0
+    sent
+}
+
+/// `packets`, each of which makes one message, as they go out when nothing holds them up.
+priv fn unmerged(codec: NvstInputCodec, packets: [Vec<u8>], as_motion: bool) -> Vec<(Vec<u8>, bool)> fails { NvstInputCodecError } {
+    let codec = codec
+    let out: Vec<(Vec<u8>, bool)> = []
+    for packet in packets {
+        let messages = codec.encode(packet, 1)?
+        assert messages.len() == 1
+        out.push((messages[0].bytes.clone(), as_motion))
+    }
+    out
+}
+
+test "relative movement that waits adds up unless the sum does not fit" {
     let d = NvstInputDelivery.new()
     defer d.release()
     let codec = NvstInputCodec {}
-    let motion = input_event(INPUT_MOUSE_RELATIVE, 22)
-    d.submit(mut codec, motion, 1, { _ => .Deferred })?
-    assert d.pending.is_empty()
-    d.submit(mut codec, key_event(true, 0), 1, { _ => .Deferred })?
-    for _ in 0u64..1000 {
-        d.submit(mut codec, motion, 1, { m =>
-            assert m.route == .ControlReliable
-            .Deferred
-        })?
+    assert held(mut d, mut codec, [moved(5, -3, 10), moved(-7, -4, 20), moved(1, 1, 30)])? == unmerged(codec, [moved(-1, -6, 30)], true)?
+    assert d.snapshot().merged_motion == 2 && d.snapshot().dropped_motion == 0
+    assert held(mut d, mut codec, [moved(std.i16.MAX, 0, 1), moved(1, 0, 2), moved(2, 0, 3)])? == unmerged(codec, [moved(std.i16.MAX, 0, 1), moved(3, 0, 3)], true)?
+    assert held(mut d, mut codec, [moved(0, std.i16.MIN, 1), moved(4, -1, 2)])? == unmerged(codec, [moved(0, std.i16.MIN, 1), moved(4, -1, 2)], true)?
+}
+
+test "the newest absolute position replaces the one that waits but not past relative movement" {
+    let d = NvstInputDelivery.new()
+    defer d.release()
+    let codec = NvstInputCodec {}
+    let packets = [pointed(1, 100), pointed(2, 100), pointed(3, 200), moved(5, 0, 1), pointed(4, 200)]
+    assert held(mut d, mut codec, packets)? == unmerged(codec, packets[1..5], true)?
+}
+
+test "a gamepad state that waits is replaced unless a button changed" {
+    let d = NvstInputDelivery.new()
+    defer d.release()
+    let codec = paired_codec()?
+    let packets = [pad_state(0, 0, 1), pad_state(1, 0, 10), pad_state(0, 0, 2), pad_state(0, 0x1000, 3), pad_state(0, 0, 4), pad_state(0, 0, 5), pad_state(1, 0, 11)]
+    let each = unmerged(codec, packets, true)?
+    // The press and the release both arrive, and every state keeps its own sequence number.
+    assert held(mut d, mut codec, packets)? == [each[2].clone(), each[6].clone(), each[3].clone(), each[5].clone()]
+}
+
+test "a key takes the movement before it along and later movement stays behind it" {
+    let d = NvstInputDelivery.new()
+    defer d.release()
+    let codec = NvstInputCodec {}
+    let expected = unmerged(codec, [moved(3, 0, 2), key_event(true, 0)], false)?
+    expected.append_move(unmerged(codec, [moved(12, 0, 4)], true)?)
+    assert held(mut d, mut codec, [moved(1, 0, 1), moved(2, 0, 2), key_event(true, 0), moved(4, 0, 3), moved(8, 0, 4)])? == expected
+}
+
+test "a full queue drops movement but keeps the newest state of every gamepad" {
+    let d = NvstInputDelivery.new()
+    defer d.release()
+    let codec = paired_codec()?
+    let packets: Vec<Vec<u8>> = [pad_state(0, 0x1000, 0)]
+    for _ in 1..PENDING_INPUT_MESSAGES { packets.push(key_event(false, 0)) }
+    packets.append_move([moved(1, 0, 1), pad_state(0, 0, 7), pad_state(1, 0x2000, 8), pad_state(1, 0, 9)])
+    let sent = held(mut d, mut codec, packets)?
+    // The second gamepad had no state to replace.
+    assert sent.len() == PENDING_INPUT_MESSAGES + 1 && d.snapshot().dropped_motion == 3
+    for (at, stick) in [(0u64, 7u16), (PENDING_INPUT_MESSAGES, 9)] {
+        assert std.bytes.load_u16_le(sent[at].0, 32) == 0 && std.bytes.load_u16_le(sent[at].0, 36) == stick
     }
-    assert d.pending.len() == 1
+}
+
+test "a gamepad that is passed through whole loses only its own unsent states" {
+    let d = NvstInputDelivery.new()
+    defer d.release()
+    let codec = paired_codec()?
+    for (packet, only_motion) in [(pad_state(0, 0, 1), true), (key_event(true, 0), false), (pad_state(1, 0, 2), false)] {
+        d.submit(mut codec, packet, 1, { _, _ => .Deferred })?
+        assert d.holds_only_motion() == only_motion
+    }
+    d.retire_gamepads(1)
+    let sent = held(mut d, mut codec, [])?
+    assert sent.len() == 2 && sent[0].0[16] == 3 && sent[1].0[14] == 1
+}
+
+test "a gamepad state that was never sent is not let go of" {
+    let d = NvstInputDelivery.new()
+    defer d.release()
+    let codec = paired_codec()?
+    d.submit(mut codec, pad_state(0, 0x1000, 1), 1, { _, _ => .Deferred })?
+    assert d.take_neutral_input(1).is_empty() && d.is_empty()
 }
 
 test "pending release reports a closed transport instead of retrying forever" {
     let d = NvstInputDelivery.new()
     defer d.release()
     let codec = NvstInputCodec {}
-    d.submit(mut codec, key_event(false, 0), 1, { _ => .Deferred })?
-    assert (try d.flush({ _ => .Closed })) == .Err(.Closed)
+    d.submit(mut codec, key_event(false, 0), 1, { _, _ => .Deferred })?
+    assert (try d.flush({ _, _ => .Closed })) == .Err(.Closed)
     assert d.pending.len() == 1
 }
 
-test "diagnostics track pending bytes deferrals and motion drops without resetting history" {
+test "diagnostics track pending bytes deferrals and merged motion without resetting history" {
     let d = NvstInputDelivery.new()
     defer d.release()
     let codec = NvstInputCodec {}
     let bytes = encoded_once(key_event(false, 0), 1)?[0].bytes.len()
     let motion = input_event(INPUT_MOUSE_RELATIVE, 22)
-    d.submit(mut codec, key_event(false, 0), 1, { _ => .Deferred })?
+    d.submit(mut codec, key_event(false, 0), 1, { _, _ => .Deferred })?
     assert d.snapshot() == NvstInputDeliverySnapshot { pending_messages: 1, pending_bytes: bytes, deferred_writes: 1 }
-    d.submit(mut codec, motion, 1, { _ => .Deferred })?
-    assert d.snapshot() == NvstInputDeliverySnapshot { pending_messages: 1, pending_bytes: bytes, deferred_writes: 2, dropped_motion: 1 }
+    d.submit(mut codec, motion, 1, { _, _ => .Deferred })?
+    let waiting = NvstInputDeliverySnapshot { pending_messages: 2, pending_bytes: bytes + 44 }
+    assert d.snapshot() == NvstInputDeliverySnapshot { deferred_writes: 3, ..waiting }
+    d.submit(mut codec, motion, 1, { _, _ => .Deferred })?
+    assert d.snapshot() == NvstInputDeliverySnapshot { deferred_writes: 5, merged_motion: 1, ..waiting }
     let _ = drained(mut d)?
-    assert d.snapshot() == NvstInputDeliverySnapshot { deferred_writes: 2, dropped_motion: 1 }
-    d.submit(mut codec, motion, 1, { _ => .Deferred })?
-    assert d.snapshot() == NvstInputDeliverySnapshot { deferred_writes: 3, dropped_motion: 2 }
-    d.submit(mut codec, motion, 1, { _ => .Sent })?
-    assert d.snapshot() == NvstInputDeliverySnapshot { deferred_writes: 3, dropped_motion: 2 }
+    assert d.snapshot() == NvstInputDeliverySnapshot { deferred_writes: 5, merged_motion: 1 }
+    d.submit(mut codec, motion, 1, { _, _ => .Sent })?
+    assert d.snapshot() == NvstInputDeliverySnapshot { deferred_writes: 5, merged_motion: 1 }
 }
 
 test "diagnostic counters saturate under prolonged pressure" {
     let d = NvstInputDelivery.new()
     defer d.release()
     d.counts.deferred_writes = std.u64.MAX
-    d.counts.dropped_motion = std.u64.MAX
+    d.counts.merged_motion = std.u64.MAX
     let codec = NvstInputCodec {}
     let motion = input_event(INPUT_MOUSE_RELATIVE, 22)
-    d.submit(mut codec, motion, 1, { _ => .Deferred })?
-    d.submit(mut codec, key_event(false, 0), 1, { _ => .Deferred })?
-    d.submit(mut codec, motion, 1, { _ => .Deferred })?
+    d.submit(mut codec, motion, 1, { _, _ => .Deferred })?
+    d.submit(mut codec, motion, 1, { _, _ => .Deferred })?
     assert d.snapshot().deferred_writes == std.u64.MAX
-    assert d.snapshot().dropped_motion == std.u64.MAX
+    assert d.snapshot().merged_motion == std.u64.MAX
 }
 
 test "paste waits behind deferred press and before subsequent release" {
@@ -188,9 +297,9 @@ test "paste waits behind deferred press and before subsequent release" {
     let expected = encoded_once(key_event(true, 0), 1)?
     expected.append_move(pasted(text, 2)?)
     expected.append_move(encoded_once(key_event(false, 0), 3)?)
-    d.submit(mut codec, key_event(true, 0), 1, { _ => .Deferred })?
-    d.submit_text(slot.submit(text)?, 2, { _ => .Deferred })?
-    d.submit(mut codec, key_event(false, 0), 3, { _ => .Deferred })?
+    d.submit(mut codec, key_event(true, 0), 1, { _, _ => .Deferred })?
+    d.submit_text(slot.submit(text)?, 2, { _, _ => .Deferred })?
+    d.submit(mut codec, key_event(false, 0), 3, { _, _ => .Deferred })?
     assert d.snapshot().pending_messages == 2
     assert d.snapshot().pending_text_messages == 1
     assert drained(mut d)? == expected
@@ -217,7 +326,7 @@ test "partial paste keeps single flight reservation and never replays sent prefi
     let expected = pasted(source, 7)?
     assert expected.len() > 2
     let sent: Vec<NvstEncodedInput> = []
-    d.submit_text(slot.submit(source)?, 7, { m => if sent.is_empty() { sent.push(m.clone()); .Sent } else { .Deferred } })?
+    d.submit_text(slot.submit(source)?, 7, { m, _ => if sent.is_empty() { sent.push(m.clone()); .Sent } else { .Deferred } })?
     assert !accepts_paste(slot)
     assert d.snapshot().pending_text_messages == expected.len() - 1
     sent.append_move(drained(mut d)?)
@@ -234,9 +343,9 @@ test "cancellation discards remaining text without discarding key releases" {
     let codec = NvstInputCodec {}
     let expected = encoded_once(key_event(true, 0), 1)?
     expected.append_move(encoded_once(key_event(false, 0), 3)?)
-    d.submit(mut codec, key_event(true, 0), 1, { _ => .Deferred })?
-    d.submit_text(slot.submit(b"paste")?, 2, { _ => .Deferred })?
-    d.submit(mut codec, key_event(false, 0), 3, { _ => .Deferred })?
+    d.submit(mut codec, key_event(true, 0), 1, { _, _ => .Deferred })?
+    d.submit_text(slot.submit(b"paste")?, 2, { _, _ => .Deferred })?
+    d.submit(mut codec, key_event(false, 0), 3, { _, _ => .Deferred })?
     slot.cancel()
     assert drained(mut d)? == expected
     assert d.snapshot().pending_text_bytes == 0
@@ -255,11 +364,11 @@ test "maximum paste is bounded and survives a full sctp normal budget" {
     for message in expected { total += message.bytes.len() }
     assert total > NORMAL_BUDGET
     assert total <= TEXT_BATCH_GUARD
-    d.submit_text(slot.submit(source)?, 9, { _ => .Deferred })?
+    d.submit_text(slot.submit(source)?, 9, { _, _ => .Deferred })?
     assert d.snapshot().pending_text_bytes == total
     let budget: u64 = NORMAL_BUDGET
     let sent: Vec<NvstEncodedInput> = []
-    d.flush({ m =>
+    d.flush({ m, _ =>
         if m.bytes.len() > budget { .Deferred } else {
             budget -= m.bytes.len()
             sent.push(m.clone())
@@ -279,9 +388,9 @@ test "only one bounded paste batch can wait at a time" {
     defer first.release()
     let second = protocol.text_input.TextInputSlot.new()
     defer second.release()
-    d.submit_text(first.submit(b"first")?, 1, { _ => .Deferred })?
+    d.submit_text(first.submit(b"first")?, 1, { _, _ => .Deferred })?
     let before = d.snapshot()
-    assert (try d.submit_text(second.submit(b"second")?, 2, { _ => .Deferred })) == .Err(.Exhausted)
+    assert (try d.submit_text(second.submit(b"second")?, 2, { _, _ => .Deferred })) == .Err(.Exhausted)
     assert d.snapshot().pending_text_messages == before.pending_text_messages
     assert d.snapshot().pending_text_bytes == before.pending_text_bytes
     assert accepts_paste(second)

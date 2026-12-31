@@ -391,6 +391,11 @@ impl RtcSctp {
                 TransportConfig::default()
                     .with_max_init_retransmits(None)
                     .with_max_data_retransmits(None)
+                    // OpenNOW: the official GeForce NOW client's timers. The RFC 4960 defaults
+                    // (3 s, 1 s, 60 s) freeze all input for seconds after a short dropout.
+                    .with_rto_initial_ms(500)
+                    .with_rto_min_ms(300)
+                    .with_rto_max_ms(1000)
                     .with_max_receive_message_size(LOCAL_MAX_MESSAGE_SIZE)
                     .with_max_send_message_size(self.remote_max_message_size),
             );

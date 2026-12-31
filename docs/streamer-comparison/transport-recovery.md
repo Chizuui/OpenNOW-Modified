@@ -70,6 +70,52 @@ the PLAY gate retain their immediate startup deadline.
 The core's bounded PLAY gate still owns failure when PLAY never completes and
 stops both workers on startup failure.
 
+## Input under loss
+
+Keys, buttons, mouse motion and gamepad states share one SCTP association. After
+a lost packet SCTP may send only one to four packets per round trip, so input
+that arrives faster than that queues up. Until this was changed, up to 64 KiB of
+mouse motion and gamepad states queued inside SCTP, where it did not expire and
+went out before a waiting key, and a retransmission waited at least one second,
+doubling up to a minute. A few lost packets at a high ping delayed every input by
+seconds, and an outage of a few seconds ended the session.
+
+The official Windows client (static analysis, defaults that the server may
+override) uses Google's dcsctp with a retransmission timeout of 500 ms at first,
+300 ms at least and 1000 ms at most. Keys, buttons, wheel and mouse motion share
+the ordered reliable control channel; gamepad states use an unordered channel
+with a lifetime. It collects mouse motion for up to 4 ms, sends it at once when a
+key or button follows, and adds up a group of more than 20 relative moves.
+
+OpenNOW now does the following:
+
+- It uses the same three timeout values, set in `vendor/str0m`. It does not use
+  the official 220 ms minimum for the round-trip variance, which gave no clear gain.
+- Motion, meaning relative and absolute mouse moves and plain gamepad states, is
+  handed to SCTP only while at most 4096 bytes are buffered there
+  (`MOTION_BUDGET`). Everything else keeps the 64 KiB budget.
+- Motion that has to wait stays in `NvstInputDelivery` and merges there. Relative
+  moves add up; a newer absolute position or gamepad state replaces the older one.
+  Nothing merges past a key or button, and gamepad states with different buttons
+  are never merged, so no press is lost.
+- A key or button takes the motion captured before it along without the
+  4096-byte limit, so a click lands where the player aimed.
+- When 256 messages wait, further motion is dropped and counted. It no longer
+  ends the session.
+
+Mouse motion stays off the reliable channel. There, one lost move would hold back
+every later move and key until it is resent. On its own unordered channel with a
+300 ms lifetime a lost packet delays only itself.
+
+The limit has a cost. A window of 4096 bytes per round trip is less than a
+1000 Hz mouse and a gamepad produce above roughly 70 ms, so on a clean link at
+90 to 250 ms moves are merged and arrive later than without the limit, mostly by
+less than 30 ms and at most by 50 ms in the simulation. 8 KiB avoids this up to
+120 ms, but keys then wait several times longer after a loss.
+
+`nvst_input_latency_tests.rs` runs the real encoder, queue and SCTP stack over a
+simulated link with a virtual clock and holds these limits.
+
 ## Header parsing and deferred layouts
 
 The canonical header parser requires signature bytes `0x47 0x53` and decodes

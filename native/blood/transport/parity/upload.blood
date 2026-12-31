@@ -15,6 +15,7 @@ struct UploadPlan { hertz: u64, loss: u64, outage_ms: u64, round_trip_ms: u64, s
 struct UploadResult {
     moves: u64 = 0
     dropped: u64 = 0
+    merged: u64 = 0
     arrived: u64 = 0
     /// Movements that arrived more than 300 ms after they were made.
     late: u64 = 0
@@ -154,9 +155,9 @@ fn upload(plan: UploadPlan) -> (UploadResult, str) needs { webrtc.Native } fails
                 if !pressed { waiting.push_back(now) }
                 input.push(key(pressed, now * 1000))
             }
-            let result = try delivery.flush({ m => channels.send_encoded(mut client, m) })
+            let result = try delivery.flush({ m, class => channels.send_encoded(mut client, m, class) })
             for bytes in input {
-                if result.is_ok() { result = try delivery.submit(mut codec, bytes, now * 1000, { m => channels.send_encoded(mut client, m) }) }
+                if result.is_ok() { result = try delivery.submit(mut codec, bytes, now * 1000, { m, class => channels.send_encoded(mut client, m, class) }) }
             }
             if result is .Err(error) {
                 ended = "${time / 1000}s:${match error { .Closed => "closed", .Exhausted => "exhausted", .Encoding(_) => "encoding" }}"
@@ -206,6 +207,7 @@ fn upload(plan: UploadPlan) -> (UploadResult, str) needs { webrtc.Native } fails
         r.release_p99_ms = ages[ages.len() * 99 / 100]
     }
     r.dropped = delivery.snapshot().dropped_motion
+    r.merged = delivery.snapshot().merged_motion
     r.packets = up.sent
     (r, ended)
 }
@@ -214,7 +216,7 @@ priv fn upload_line(plan: UploadPlan) -> str needs { webrtc.Native } fails { web
     let started = std.perf.now_ns()
     let (r, ended) = upload(plan)?
     let cpu = (std.perf.now_ns() - started) / 1_000_000
-    "moves=${r.moves} dropped=${r.dropped} arrived=${r.arrived} late=${r.late} oldest_move_ms=${r.oldest_move_ms} longest_gap_ms=${r.longest_gap_ms} release_p50_ms=${r.release_p50_ms} release_p99_ms=${r.release_p99_ms} release_max_ms=${r.release_max_ms} keys=${r.keys} keys_arrived=${r.keys_arrived} reports=${r.reports} refused=${r.refused} packets=${r.packets} ended=$ended cpu_ms=$cpu\n"
+    "moves=${r.moves} dropped=${r.dropped} merged=${r.merged} arrived=${r.arrived} late=${r.late} oldest_move_ms=${r.oldest_move_ms} longest_gap_ms=${r.longest_gap_ms} release_p50_ms=${r.release_p50_ms} release_p99_ms=${r.release_p99_ms} release_max_ms=${r.release_max_ms} keys=${r.keys} keys_arrived=${r.keys_arrived} reports=${r.reports} refused=${r.refused} packets=${r.packets} ended=$ended cpu_ms=$cpu\n"
 }
 
 /// Plays the session that the numbers in `args` describe.

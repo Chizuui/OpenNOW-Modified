@@ -227,13 +227,13 @@ impl NvstInputChannels {
         self.send_control(rtc, &remote_cursor_tracking(enabled))
     }
 
-    pub(crate) fn send_encoded(self, rtc: &mut Rtc, message: &NvstEncodedInput) -> NvstInputWrite {
-        self.write_classified(
-            rtc,
-            self.encoded_channel(message),
-            &message.bytes,
-            WriteClass::Normal,
-        )
+    pub(crate) fn send_encoded(
+        self,
+        rtc: &mut Rtc,
+        message: &NvstEncodedInput,
+        class: WriteClass,
+    ) -> NvstInputWrite {
+        self.write_classified(rtc, self.encoded_channel(message), &message.bytes, class)
     }
 
     pub(crate) fn encoded_channel_is_open(self, rtc: &mut Rtc, message: &NvstEncodedInput) -> bool {
@@ -383,6 +383,7 @@ impl NvstInputChannelState {
         channels: NvstInputChannels,
         rtc: &mut Rtc,
         message: &NvstEncodedInput,
+        class: WriteClass,
     ) -> NvstInputWrite {
         if self.closed {
             return NvstInputWrite::Closed;
@@ -390,7 +391,7 @@ impl NvstInputChannelState {
         if message.route == NvstInputRoute::InputPartial && !self.input_open {
             return NvstInputWrite::Deferred;
         }
-        channels.send_encoded(rtc, message)
+        channels.send_encoded(rtc, message, class)
     }
 
     pub(crate) fn activation_sent(&self) -> bool {
@@ -617,6 +618,70 @@ impl NvstEncodedInput {
     pub(crate) fn is_meaningful(&self) -> bool {
         self.meaningful
     }
+
+    /// The device whose newer motion can stand in for this message. Keys, buttons, wheel, text, HID
+    /// reports and topology changes have none and are always delivered one by one.
+    pub(crate) fn motion_source(&self) -> Option<MotionSource> {
+        let bytes = &self.bytes;
+        match self.route {
+            NvstInputRoute::ControlPartial => matches!(
+                read_u32_le(bytes, 16),
+                Some(INPUT_MOUSE_RELATIVE | INPUT_MOUSE_ABSOLUTE)
+            )
+            .then_some(MotionSource::Mouse),
+            NvstInputRoute::InputPartial => (bytes.len() == 58
+                && read_u16_le(bytes, 0) == Some(COMMAND_GAMEPAD)
+                && bytes[13] == 0x26)
+                .then(|| MotionSource::Gamepad(bytes[14])),
+            NvstInputRoute::ControlReliable => None,
+        }
+    }
+
+    /// Folds `newer`, from the same source, into this message that has not been sent yet. Returns
+    /// false when that would lose distance or a button change.
+    pub(crate) fn merge_motion(&mut self, newer: &Self) -> bool {
+        let (old, new) = (&self.bytes, &newer.bytes);
+        if old.len() != new.len() {
+            return false;
+        }
+        match self.motion_source() {
+            Some(MotionSource::Mouse) => {
+                // Type and size before the coordinates; flags and viewport up to the timestamp.
+                if old[..20] != new[..20] || old[24..36] != new[24..36] {
+                    return false;
+                }
+                let mut position = [new[20], new[21], new[22], new[23]];
+                if read_u32_le(old, 16) == Some(INPUT_MOUSE_RELATIVE) {
+                    let delta = |bytes: &[u8], at| i16::from_be_bytes([bytes[at], bytes[at + 1]]);
+                    let (Some(x), Some(y)) = (
+                        delta(old, 20).checked_add(delta(new, 20)),
+                        delta(old, 22).checked_add(delta(new, 22)),
+                    ) else {
+                        return false;
+                    };
+                    position[..2].copy_from_slice(&x.to_be_bytes());
+                    position[2..].copy_from_slice(&y.to_be_bytes());
+                }
+                self.bytes.clone_from(new);
+                self.bytes[20..24].copy_from_slice(&position);
+            }
+            Some(MotionSource::Gamepad(_)) => {
+                // The type 12 report starts at 20: connected bitmap at 28, buttons at 32.
+                if old[28..30] != new[28..30] || old[32..34] != new[32..34] {
+                    return false;
+                }
+                self.bytes.clone_from(new);
+            }
+            None => return false,
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MotionSource {
+    Mouse,
+    Gamepad(u8),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2330,7 +2395,7 @@ mod tests {
             meaningful: true,
         };
         assert_eq!(
-            state.send_encoded(channels, &mut rtc, &message),
+            state.send_encoded(channels, &mut rtc, &message, WriteClass::Normal),
             NvstInputWrite::Deferred
         );
         assert!(!state.handshake_timed_out(
@@ -2342,7 +2407,7 @@ mod tests {
         assert!(!state.handshake_timed_out(Some(now), now + INPUT_HANDSHAKE_TIMEOUT));
         assert!(state.channel_closed(channels, channels.input_partial));
         assert_eq!(
-            state.send_encoded(channels, &mut rtc, &message),
+            state.send_encoded(channels, &mut rtc, &message, WriteClass::Normal),
             NvstInputWrite::Closed
         );
     }

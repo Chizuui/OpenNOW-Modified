@@ -21,7 +21,8 @@ priv fn show_message(message: transport.NvstEncodedInput, mut out: str) {
 /// How the transport answers the writes of one step.
 struct Link { pattern: u8, writes: u32 = 0 }
 
-priv fn Link.send(mut l: Link, message: transport.NvstEncodedInput, mut out: str) -> transport.NvstInputWrite {
+/// A star marks what is sent as movement.
+priv fn Link.send(mut l: Link, message: transport.NvstEncodedInput, class: transport.WriteClass, mut out: str) -> transport.NvstInputWrite {
     l.writes += 1
     let outcome: transport.NvstInputWrite = match l.pattern {
         0 => .Sent
@@ -30,6 +31,7 @@ priv fn Link.send(mut l: Link, message: transport.NvstEncodedInput, mut out: str
         _ => .Closed
     }
     out.push(match outcome { .Sent => " Sent", .Deferred => " Deferred", .Closed => " Closed" })
+    if class == .Motion { out.push("*") }
     show_message(message, mut out)
     outcome
 }
@@ -42,7 +44,7 @@ priv fn finish(move result: std.Result<(), transport.NvstInputDeliveryError>, d:
         .Err(.Closed) => out.push(" closed")
     }
     let s = d.snapshot()
-    out.push(" [${s.pending_messages} ${s.pending_bytes} ${s.pending_text_messages} ${s.pending_text_bytes} ${s.deferred_writes} ${s.dropped_motion}]")
+    out.push(" [${s.pending_messages} ${s.pending_bytes} ${s.pending_text_messages} ${s.pending_text_bytes} ${s.deferred_writes} ${s.dropped_motion} ${s.merged_motion}]")
 }
 
 priv fn server_bytes(bytes: [u8], mut out: str) {
@@ -132,7 +134,7 @@ priv fn paste_step(mut d: transport.NvstInputDelivery, slot: protocol.text_input
     match move (try slot.submit(data)) {
         .Ok(text) => {
             let link = Link { pattern: record.arg }
-            let result = try d.submit_text(move text, record.at, { m => link.send(m, mut out) })
+            let result = try d.submit_text(move text, record.at, { m, class => link.send(m, class, mut out) })
             finish(move result, d, mut out)
         }
         .Err(error) => out.push(match error { .Invalid => " Invalid", .TooLarge => " TooLarge", .Busy => " Busy", .Unavailable => " Unavailable" })
@@ -160,12 +162,12 @@ priv fn input_sequence(records: [Record], bytes: [u8], mut out: str) needs { pro
                     .Err(error) => out.push(" $error")
                 }
                 let link = Link { pattern: record.arg }
-                let result = try d.submit(mut codec, data, record.at, { m => link.send(m, mut out) })
+                let result = try d.submit(mut codec, data, record.at, { m, class => link.send(m, class, mut out) })
                 finish(move result, d, mut out)
             }
             FLUSH => {
                 let link = Link { pattern: record.arg }
-                let result = try d.flush({ m => link.send(m, mut out) })
+                let result = try d.flush({ m, class => link.send(m, class, mut out) })
                 finish(move result, d, mut out)
             }
             PASTE => paste_step(mut d, slot, record, data, mut out)

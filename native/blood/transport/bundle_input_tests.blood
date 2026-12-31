@@ -34,14 +34,14 @@ priv fn press() -> Vec<u8> { input_event(INPUT_KEY_UP, 18) }
 
 test "input that has to wait keeps the session and is sent later" {
     provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
-        for (kind, length, waits) in [(3u32, 18u64, true), (4, 18, true), (8, 18, true), (9, 18, true), (10, 22, true), (5, 26, false), (7, 22, false)] {
+        for (kind, length) in [(3u32, 18u64), (4, 18), (8, 18), (9, 18), (10, 22), (5, 26), (7, 22)] {
             let r = input_rig()?
             defer r.release()
             assert r.submit(input_event(kind, length), .None)
             assert r.ready() && r.silent()
             let written: u64 = 0
-            assert (try r.input.delivery.flush({ _ => written += 1; .Sent })).is_ok()
-            assert written == (if waits { 1 } else { 0 })
+            assert (try r.input.delivery.flush({ _, _ => written += 1; .Sent })).is_ok()
+            assert written == 1
         }
     }
 }
@@ -91,7 +91,7 @@ fn InputRig.warned(r: InputRig) -> bool { r.d.worker.feedback.with({ mut f => f.
 /// Sends `bytes` over a channel that takes everything.
 priv fn NvstInputDelivery.write_through(mut d: NvstInputDelivery, w: ReceiverWorker, bytes: [u8]) -> bool {
     let codec = NvstInputCodec {}
-    let done = try d.submit(mut codec, bytes, 1, { message =>
+    let done = try d.submit(mut codec, bytes, 1, { message, _ =>
         w.note_user_input(message, .Sent)
         .Sent
     })
@@ -99,7 +99,7 @@ priv fn NvstInputDelivery.write_through(mut d: NvstInputDelivery, w: ReceiverWor
 }
 
 priv fn NvstInputDelivery.flush_through(mut d: NvstInputDelivery, w: ReceiverWorker) -> bool {
-    let done = try d.flush({ message =>
+    let done = try d.flush({ message, _ =>
         w.note_user_input(message, .Sent)
         .Sent
     })
@@ -107,7 +107,7 @@ priv fn NvstInputDelivery.flush_through(mut d: NvstInputDelivery, w: ReceiverWor
 }
 
 priv fn NvstInputDelivery.write_text_through(mut d: NvstInputDelivery, w: ReceiverWorker, move text: protocol.text_input.UnicodeText) -> bool {
-    let done = try d.submit_text(move text, 1, { message =>
+    let done = try d.submit_text(move text, 1, { message, _ =>
         w.note_user_input(message, .Sent)
         .Sent
     })
@@ -155,7 +155,7 @@ test "typed unicode wire success clears idle warning but cancelled text does not
         r.warn()
         slot.cancel()
         let written = false
-        let cancelled = try r.input.delivery.submit_text(move text, 1, { _ => written = true; .Sent })
+        let cancelled = try r.input.delivery.submit_text(move text, 1, { _, _ => written = true; .Sent })
         assert cancelled.is_ok() && !written && r.warned()
     }
 }

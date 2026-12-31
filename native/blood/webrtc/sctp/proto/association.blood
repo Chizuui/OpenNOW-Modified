@@ -128,6 +128,7 @@ pub fn Association.new(client: bool, max_payload_size: u32, max_send_message_siz
     let payload = std.num.max(max_payload_size, 1)
     let mtu = payload + COMMON_HEADER.to_u32() + DATA_CHUNK_HEADER
     let tsn = secrets.initial_tsn
+    let limits = if client { CLIENT_RTO } else { SERVER_RTO }
     let a = Association {
         state: .Closed, max_send_message_size, max_receive_message_size, drained: false
         peer_verification_tag: 0, my_verification_tag: secrets.tag, my_next_tsn: tsn, peer_last_tsn: 0, min_tsn_to_measure: tsn
@@ -139,7 +140,7 @@ pub fn Association.new(client: bool, max_payload_size: u32, max_send_message_siz
         received: ReceivedTsns.new(), inflight: InflightQueue.new(), pending: PendingQueue.new(), control: std.VecDeque.new()
         mtu, max_payload_size: payload
         cumulative_tsn_ack_point: tsn.wrapping_sub(1), advanced_peer_tsn_ack_point: tsn.wrapping_sub(1), use_forward_tsn: false
-        rto: RtoManager.new(), timers: TimerTable.new()
+        rto: RtoManager.new(limits), timers: TimerTable.new(limits.max)
         cwnd: std.num.min(4 * mtu, std.num.max(2 * mtu, 4380)), rwnd: 0, ssthresh: 0, partial_bytes_acked: 0
         in_fast_recovery: false, fast_recover_exit_point: 0
         ack_state: .Idle, delayed_ack_triggered: false, immediate_ack_triggered: false
@@ -516,7 +517,10 @@ priv fn take_offer(mut a: Association, h: CommonHeader, move o: Offer, now: u64)
     }
     // Action A: the peer restarted. Nothing of the old association goes on.
     let was_up = a.state != .Closed
+    let limits = a.rto.limits
     a = Association.new(false, a.max_payload_size, a.max_send_message_size, a.max_receive_message_size, o.secrets.clone(), now)
+    a.rto = RtoManager.new(limits)
+    a.timers = TimerTable.new(limits.max)
     accept_init(mut a, h, o.init)
     a.state = .Established
     a.events.push(if was_up { .Restarted } else { .Connected })

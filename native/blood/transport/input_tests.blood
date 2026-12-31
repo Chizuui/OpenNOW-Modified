@@ -487,13 +487,13 @@ test "gamepad waits for its channel and missing open is bounded" {
         let _ = state.channel_data(channels, channels.control_reliable, [0x0e, 0x02, 0x02, 0x00])
         assert state.is_ready()
         let message = NvstEncodedInput { route: .InputPartial, bytes: [1], meaningful: true }
-        assert state.send_encoded(channels, mut rtc, message) == .Deferred
+        assert state.send_encoded(channels, mut rtc, message, .Normal) == .Deferred
         assert !state.handshake_timed_out(.Some(ORIGIN), ORIGIN + INPUT_HANDSHAKE_TIMEOUT_NS - NS_PER_MS)
         assert state.handshake_timed_out(.Some(ORIGIN), ORIGIN + INPUT_HANDSHAKE_TIMEOUT_NS)
         let _ = state.channel_opened(channels, channels.input_partial)
         assert !state.handshake_timed_out(.Some(ORIGIN), ORIGIN + INPUT_HANDSHAKE_TIMEOUT_NS)
         assert state.channel_closed(channels, channels.input_partial)
-        assert state.send_encoded(channels, mut rtc, message) == .Closed
+        assert state.send_encoded(channels, mut rtc, message, .Normal) == .Closed
     }
 }
 

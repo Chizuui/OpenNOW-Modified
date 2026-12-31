@@ -1,10 +1,15 @@
 pub(crate) const TRANSPORT_AGGREGATE_CAPACITY: usize = 128 * 1024;
 pub(crate) const TEARDOWN_RESERVE: usize = 64 * 1024;
 pub(crate) const NORMAL_BUDGET: usize = TRANSPORT_AGGREGATE_CAPACITY - TEARDOWN_RESERVE;
+/// Mouse motion and gamepad states wait outside SCTP beyond this many buffered bytes. After a loss
+/// SCTP may have only four packets (about 4.4 KB) in flight, and anything it queues behind them can
+/// no longer be merged, never expires, and is sent before a waiting key.
+pub(crate) const MOTION_BUDGET: usize = 4 * 1024;
 pub(crate) const TEXT_BATCH_GUARD: usize = 128 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WriteClass {
+    Motion,
     Normal,
     Teardown,
 }
@@ -31,6 +36,7 @@ pub(crate) fn admit_write(
         return WriteAdmission::EmptyWrite;
     }
     let limit = match class {
+        WriteClass::Motion => MOTION_BUDGET,
         WriteClass::Normal => NORMAL_BUDGET,
         WriteClass::Teardown => TRANSPORT_AGGREGATE_CAPACITY,
     };
@@ -60,6 +66,16 @@ mod tests {
             admit_write(TRANSPORT_AGGREGATE_CAPACITY, 1, WriteClass::Teardown),
             WriteAdmission::OverBudget
         );
+    }
+
+    #[test]
+    fn motion_admission_leaves_the_normal_budget_to_everything_else() {
+        assert!(admit_write(MOTION_BUDGET - 44, 44, WriteClass::Motion).is_admitted());
+        assert_eq!(
+            admit_write(MOTION_BUDGET - 43, 44, WriteClass::Motion),
+            WriteAdmission::OverBudget
+        );
+        assert!(admit_write(MOTION_BUDGET, 44, WriteClass::Normal).is_admitted());
     }
 
     #[test]

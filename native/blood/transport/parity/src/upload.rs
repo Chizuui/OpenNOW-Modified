@@ -151,10 +151,10 @@ pub fn run(hertz: u64, loss: u64, outage_ms: u64, round_trip_ms: u64, seconds: u
                 }
                 input.push(key(pressed, now * 1000));
             }
-            let mut result = delivery.flush(|message| channels.send_encoded(&mut client, message));
+            let mut result = delivery.flush(|message, class| channels.send_encoded(&mut client, message, class));
             for bytes in input {
                 if result.is_ok() {
-                    result = delivery.submit(&mut codec, &bytes, now * 1000, |message| channels.send_encoded(&mut client, message));
+                    result = delivery.submit(&mut codec, &bytes, now * 1000, |message, class| channels.send_encoded(&mut client, message, class));
                 }
             }
             if let Err(error) = result {
@@ -215,7 +215,7 @@ pub fn run(hertz: u64, loss: u64, outage_ms: u64, round_trip_ms: u64, seconds: u
     ages.sort_unstable();
     let percentile = |share: usize| ages.get(ages.len() * share / 100).copied().unwrap_or(0);
     println!(
-        "moves={moves} dropped={} arrived={arrived} late={late} oldest_move_ms={oldest_move} longest_gap_ms={longest_gap} release_p50_ms={} release_p99_ms={} release_max_ms={slowest_release} keys={keys} keys_arrived={keys_arrived} reports={reports} refused={refused} packets={} ended={ended} cpu_ms={}",
-        delivery.snapshot().dropped_motion, percentile(50), percentile(99), up.sent, started.elapsed().as_millis()
+        "moves={moves} dropped={} merged={} arrived={arrived} late={late} oldest_move_ms={oldest_move} longest_gap_ms={longest_gap} release_p50_ms={} release_p99_ms={} release_max_ms={slowest_release} keys={keys} keys_arrived={keys_arrived} reports={reports} refused={refused} packets={} ended={ended} cpu_ms={}",
+        delivery.snapshot().dropped_motion, delivery.snapshot().merged_motion, percentile(50), percentile(99), up.sent, started.elapsed().as_millis()
     );
 }

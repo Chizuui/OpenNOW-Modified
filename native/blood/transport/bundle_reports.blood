@@ -24,6 +24,8 @@ struct BundleReports {
     last_keyframe_log: Option<u64> = .None
     keepalive: ControlKeepaliveHealth = ControlKeepaliveHealth {}
     server_control: ServerControlDiagnostics = ServerControlDiagnostics {}
+    /// The most that SCTP held since the last statistics.
+    peak_buffered: u64 = 0
     started: u64
     last_stats_log: u64
 }
@@ -174,7 +176,7 @@ fn BundleReports.log_stats(r: BundleReports, w: ReceiverWorker, receiver: NvstVi
     let bandwidth = r.batch.last_qos_report.bandwidth
     let quality = "qosBweKbps=${bandwidth.estimate_kbps} qosUtilPercent=${bandwidth.utilization_percent} qosOwdUs=${bandwidth.queue_delay_us} qosJitterUs=${bandwidth.jitter_us}"
     let (assembled, stages) = w.feedback.with({ mut f => (f.completed_frame_bytes, f.frame_stage_timings()) })
-    protocol.log.log_async("INFO", "nvst-input", "pendingMessages=${input.pending_messages} pendingBytes=${input.pending_bytes} pendingTextMessages=${input.pending_text_messages} pendingTextBytes=${input.pending_text_bytes} deferredWrites=${input.deferred_writes} droppedMotion=${input.dropped_motion}")
+    protocol.log.log_async("INFO", "nvst-input", "pendingMessages=${input.pending_messages} pendingBytes=${input.pending_bytes} pendingTextMessages=${input.pending_text_messages} pendingTextBytes=${input.pending_text_bytes} deferredWrites=${input.deferred_writes} droppedMotion=${input.dropped_motion} mergedMotion=${input.merged_motion} peakBufferedBytes=${r.peak_buffered}")
     protocol.log.log_async("INFO", "nvst-control", "keepaliveFailures=${r.keepalive.failures} keepaliveConsecutiveFailures=${r.keepalive.consecutive_failures} keepaliveRecoveries=${r.keepalive.recoveries} unknownCommands=${r.server_control.unknown} lastUnknownCommand=$last_unknown malformedCommands=${r.server_control.malformed} invalidStreamCommands=${r.server_control.invalid_stream}")
     protocol.log.log_async("INFO", "nvst-bundle", "${receiver.stats_line(elapsed)} $transport frame_ack=${r.batch.frame_acks_sent} pacing=${r.pacing_sent} qos=${r.batch.qos_reports_sent} videoBytesAssembled=$assembled $quality")
     protocol.log.LogSink.stderr("NVST control-stats elapsed=${std.text.fmt_f64_fixed_ties_even(secs_f64(elapsed), 1)}s frameAck=${r.batch.frame_acks_sent} lastAck=$last_ack pacing=${r.pacing_sent} qos=${r.batch.qos_reports_sent} assembledBytesAtLastQos=${r.batch.last_qos_report.bytes_received} $quality")
