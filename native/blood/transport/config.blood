@@ -108,6 +108,8 @@ pub struct NvstVideoConfig {
     /// False when the server takes DTLS as the first datagram on the bundle port and never answers STUN
     /// there. The bundle then sends no ICE checks and no pings.
     pub bundle_ice: bool
+    /// False when the seat's offer turned RTP retransmission off.
+    pub rtp_nack: bool
     pub codec: NvstVideoCodec
     pub audio_track: Option<NvstAudioTrack>
     pub microphone_available: bool
@@ -207,6 +209,7 @@ pub fn NvstVideoConfig.from_legacy_handoff(o: std.json.Value, settings_codec: Op
     let unified_socket = optional_bool(o, "unifiedSocket")? ?? false
     if unified_socket && mjolnir_udp_port is .Some(_) { fail .OutOfRange { field: "unifiedSocket" } }
     let bundle_ice = optional_bool(o, "bundleIce")? ?? true
+    let rtp_nack = optional_bool(o, "rtpNack")? ?? true
     let hid_device_mask = optional_u32(o, "hidDeviceMask")? ?? 0
     let stun_credentials: Option<NvstStunCredentials> = .None
     if ping_version == .Some(6) || remote_dtls_fingerprint is .Some(_) {
@@ -250,6 +253,7 @@ pub fn NvstVideoConfig.from_legacy_handoff(o: std.json.Value, settings_codec: Op
         mjolnir_udp_port
         unified_socket
         bundle_ice
+        rtp_nack
         codec
         audio_track
         expected_payload_type

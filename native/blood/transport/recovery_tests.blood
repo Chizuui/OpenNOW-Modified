@@ -318,6 +318,29 @@ test "timer expiry drains a buffered successor without another packet" {
     }
 }
 
+test "a seat without retransmission gets the recovery request after 16 ms" {
+    provide { base.crypto.Native, protocol.log.LogSink } {
+        let s = stream(r#""reorderWindowPackets":1024,"rtpNack":false"#)?
+        defer TestStream.release(move s)
+        assert s.fec_frame(1, 2, 0) == [seen_frame(1, true, true)]
+        s.damaged_fec_frame(2, 0)
+        assert s.fec_frame(3, 1, MS).is_empty() && s.take_nack(T0 + MS) is .None
+        s.poll(16 * MS)
+        assert s.events.is_empty()
+        s.poll(17 * MS)
+        assert s.gaps() == [PacketRange { first: 7, last: 7 }] && s.take_range() == lost(2, 2)
+
+        let plain = stream(r#""reorderWindowPackets":1024,"rtpNack":false"#)?
+        defer TestStream.release(move plain)
+        plain.push(typed_frame(0, 1, 2, 0x65), 0)
+        plain.push(typed_frame(2, 3, 1, 0x41), 0)
+        plain.poll(15 * MS)
+        assert plain.events.is_empty()
+        plain.poll(16 * MS)
+        assert plain.gaps() == [PacketRange { first: 1, last: 1 }]
+    }
+}
+
 test "rfi retries preserve the episode deadline and stop on recovery" {
     provide { base.crypto.Native, protocol.log.LogSink } {
         let s = stream(WIDE)?

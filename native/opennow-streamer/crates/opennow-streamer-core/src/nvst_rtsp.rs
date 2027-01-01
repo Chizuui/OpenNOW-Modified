@@ -1499,6 +1499,7 @@ fn prepare_on_endpoint(
         "mjolnirUdpPort":(!unified_socket).then_some(mjolnir_port),
         "unifiedSocket":unified_socket,
         "bundleIce":bundle_ice,
+        "rtpNack":offered_bool(&describe.body, "video[0].enableRtpNack"),
         "videoPeerIp":video_peer_ip,
         "videoPeerPort":video_peer_port,
         "videoPeerPortEnd":video_peer_port_end,

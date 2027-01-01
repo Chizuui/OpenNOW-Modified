@@ -43,6 +43,16 @@ buffered successors to proceed through the existing discontinuity/RFI path.
 TR13 cites **D** macOS timed source-queue operations and **L** Windows
 `NACK waiting queue limit time: 52 ms`.
 
+That wait applies only when the seat retransmits. The alliance seat YES offers
+`video[0].enableRtpNack:0`, and in five sessions on 1 January 2027 about 1% of the
+requested packets arrived in time (28 of 7357 in the last). Waiting there only
+delayed the request for a recovery frame. When the offer is 0, a gap now waits
+16 ms and no NACK is sent; a missing or 1 offer keeps the 52 ms. In the official
+Windows client (static analysis) the plain queue without NACK uses
+`general.rtpQueueMaxDurationMs`, 8 ms by default and set to 8 or 16 ms by
+connection type (`0x1802d9a7e`, `0x180222ec2`, `0x180222eef`); 52 ms is swapped in
+only while NACK is active (`0x1803a7880`).
+
 FEC blocks wait for retransmission side by side. A block's 52 ms wait starts
 when a packet from a later block arrives, and a hole's when the block behind it
 arrives, not when the gap reaches the head of the queue; before this, a loss

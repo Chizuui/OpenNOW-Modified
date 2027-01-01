@@ -149,12 +149,24 @@ pub linear struct NvstVideoReceiver {
     priv media: VideoMedia
 }
 
+priv fn plain_queue(config: NvstVideoConfig) -> RtpReorderBuffer {
+    let queue = RtpReorderBuffer.new(config.reorder_window_packets)
+    if !config.rtp_nack { queue.gap_timeout = REORDER_TIMEOUT_WITHOUT_NACK_NS }
+    queue
+}
+
+priv fn fec_queue(config: NvstVideoConfig) -> FecReorderBuffer {
+    let queue = FecReorderBuffer.new(config.video_packet_size)
+    if !config.rtp_nack { queue.gap_timeout = REORDER_TIMEOUT_WITHOUT_NACK_NS }
+    queue
+}
+
 pub fn NvstVideoReceiver.new(move config: NvstVideoConfig, move feedback: SharedNvstFeedback, now: u64) -> NvstVideoReceiver needs { base.crypto.Native } {
     let srtp = SrtpReceiver.new(config.srtp)
     let srtcp: Option<SrtcpSender> = if config.rtcp_on_sctp { .None } else { SrtcpSender.new(config.srtp) }
     let media = VideoMedia {
-        reorder: RtpReorderBuffer.new(config.reorder_window_packets)
-        fec_reorder: FecReorderBuffer.new(config.video_packet_size)
+        reorder: plain_queue(config)
+        fec_reorder: fec_queue(config)
         assembler: VideoAccessUnitAssembler.new(config.codec, config.max_access_unit_bytes)
         config: move config
         timeout_origin: now
@@ -187,8 +199,8 @@ pub fn NvstVideoReceiver.poll_frame_progress(mut r: NvstVideoReceiver, now: u64,
 pub fn NvstVideoReceiver.frame_progress(r: NvstVideoReceiver) -> NvstFrameProgress { r.media.progress(r.feedback) }
 
 priv fn VideoMedia.reset(mut r: VideoMedia, feedback: SharedNvstFeedback, now: u64) {
-    r.reorder = RtpReorderBuffer.new(r.config.reorder_window_packets)
-    r.fec_reorder = FecReorderBuffer.new(r.config.video_packet_size)
+    r.reorder = plain_queue(r.config)
+    r.fec_reorder = fec_queue(r.config)
     r.assembler.reset()
     r.last_stream_packet_index = .None
     r.next_frame_contiguous = false
@@ -434,8 +446,10 @@ priv fn VideoMedia.consume_reorder_result(mut r: VideoMedia, feedback: SharedNvs
     write_notes(mut r.fec_reorder.notes)
     if !progressed && nack is .None && later_nacks.is_empty() && dropped is .None { return false }
     feedback.with({ mut f =>
-        if nack is .Some(range) { f.request_nack(range.first, range.last, now) }
-        for i in 0..later_nacks.len() { f.request_nack(later_nacks[i].first, later_nacks[i].last, now) }
+        if r.config.rtp_nack {
+            if nack is .Some(range) { f.request_nack(range.first, range.last, now) }
+            for i in 0..later_nacks.len() { f.request_nack(later_nacks[i].first, later_nacks[i].last, now) }
+        }
         if dropped is .Some(reason) {
             if reason is .StaleRtpPacket { .. } { r.stale_packets += 1 }
             events.push(.Dropped { reason })

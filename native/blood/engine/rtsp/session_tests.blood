@@ -115,7 +115,7 @@ test "a seat without AV1 is announced with the fallback codec" {
 
 test "a seat that names no video peer gets a socket for each CloudMatch port and no ICE" {
     provide { Bench } {
-        let n = negotiation(OFFER, "Transport: \r\nX-Nv-Ping: 6\r\nX-Nv-Ping-Payload: seat47998\r\n", [])?
+        let n = negotiation("${OFFER}a=x-nv-video[0].enableRtpNack:0\r\n", "Transport: \r\nX-Nv-Ping: 6\r\nX-Nv-Ping-Payload: seat47998\r\n", [])?
         let Negotiation { outcome, bout } = move n
         let Bout { client, seat } = move bout
         client.release()
@@ -124,7 +124,7 @@ test "a seat that names no video peer gets a socket for each CloudMatch port and
         let text = std.json.encode(made.handoff)
         for part in [
             r#""videoPeerIp":"203.0.113.2""#, r#""videoPeerPort":17181"#, r#""videoPeerPortEnd":17181"#, r#""bundlePeerPort":17184"#
-            r#""mjolnirUdpPort":49005"#, r#""unifiedSocket":false"#, r#""bundleIce":false"#, r#""pingPayload":"seat47998""#
+            r#""mjolnirUdpPort":49005"#, r#""unifiedSocket":false"#, r#""bundleIce":false"#, r#""pingPayload":"seat47998""#, r#""rtpNack":false"#
         ] { assert text.contains(part) }
         assert made.announce_body.contains("enableUnifiedSocket:0")
     }

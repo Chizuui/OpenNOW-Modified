@@ -2,6 +2,9 @@
 namespace transport
 
 pub const REORDER_DEQUEUE_TIMEOUT_NS: u64 = 52_000_000
+/// Without retransmission only reordering can fill a gap, and waiting delays the request for a
+/// recovery frame. The official client waits 8 or 16 ms then, depending on the connection type.
+pub const REORDER_TIMEOUT_WITHOUT_NACK_NS: u64 = 16_000_000
 pub const MAX_REORDER_WINDOW: u64 = 2048
 pub const MAX_PENDING_FEC_BLOCKS: u64 = 128
 pub const NVST_FEC_RTP_HEADER_ALLOWANCE: u64 = 16
@@ -29,10 +32,11 @@ pub struct RtpReorderBuffer {
     packets: std.BTreeMap<u64, RtpPacket>
     max_packets: u64
     gap_wait: Option<(u64, u64)>
+    gap_timeout: u64
 }
 
 pub fn RtpReorderBuffer.new(max_packets: u64) -> RtpReorderBuffer {
-    RtpReorderBuffer { next_index: .None, packets: std.BTreeMap.new(), max_packets, gap_wait: .None }
+    RtpReorderBuffer { next_index: .None, packets: std.BTreeMap.new(), max_packets, gap_wait: .None, gap_timeout: REORDER_DEQUEUE_TIMEOUT_NS }
 }
 
 pub fn RtpReorderBuffer.push(mut b: RtpReorderBuffer, move packet: RtpPacket, now: u64) -> ReorderResult {
@@ -77,7 +81,7 @@ pub fn RtpReorderBuffer.drain(mut b: RtpReorderBuffer, now: u64, started_recover
         if b.gap_wait is .Some(wait) && wait.0 == expected { gap_started = wait.1 }
         else { b.gap_wait = .Some((expected, now)) }
         let exceeded = first_available - expected >= b.max_packets || b.packets.len() >= b.max_packets
-        let timed_out = webrtc.since(now, gap_started) >= REORDER_DEQUEUE_TIMEOUT_NS
+        let timed_out = webrtc.since(now, gap_started) >= b.gap_timeout
         if !exceeded && !timed_out { break }
         result.recovery = .Some(PacketRange { first: expected, last: first_available - 1 })
         result.ready.clear()
@@ -250,12 +254,13 @@ pub struct FecReorderBuffer {
     pub blocks: Vec<FecBlock>
     completed_through: Option<u64>
     pub shard_len: u64
+    gap_timeout: u64
     /// Lines for stderr that the caller has not taken yet.
     pub notes: Vec<str> = []
 }
 
 pub fn FecReorderBuffer.new(video_packet_size: u64) -> FecReorderBuffer {
-    FecReorderBuffer { blocks: [], completed_through: .None, shard_len: video_packet_size + NVST_FEC_RTP_HEADER_ALLOWANCE }
+    FecReorderBuffer { blocks: [], completed_through: .None, shard_len: video_packet_size + NVST_FEC_RTP_HEADER_ALLOWANCE, gap_timeout: REORDER_DEQUEUE_TIMEOUT_NS }
 }
 
 /// `at` is at most the length, so the insert cannot fail.
@@ -318,7 +323,7 @@ pub fn FecReorderBuffer.poll_deadline(mut b: FecReorderBuffer, now: u64) -> Reor
     while !b.blocks.is_empty() {
         let base = b.blocks[0].base_index
         if b.completed_through is .Some(expected) && base > expected {
-            if webrtc.since(now, b.blocks[0].arrived_at) < REORDER_DEQUEUE_TIMEOUT_NS
+            if webrtc.since(now, b.blocks[0].arrived_at) < b.gap_timeout
                 && base - expected < MAX_REORDER_WINDOW
                 && b.blocks.len() < MAX_PENDING_FEC_BLOCKS {
                 result.nack = .Some(PacketRange { first: expected, last: base - 1 })
@@ -358,7 +363,7 @@ pub fn FecReorderBuffer.poll_deadline(mut b: FecReorderBuffer, now: u64) -> Reor
 
         let .Some(stalled_since) = b.blocks[0].stalled_since else { break }
         let block_span = b.blocks[b.blocks.len() - 1].base_index - base
-        if webrtc.since(now, stalled_since) < REORDER_DEQUEUE_TIMEOUT_NS
+        if webrtc.since(now, stalled_since) < b.gap_timeout
             && block_span < MAX_REORDER_WINDOW
             && b.blocks.len() < MAX_PENDING_FEC_BLOCKS {
             result.nack = first_missing_data_run(b.blocks[0])

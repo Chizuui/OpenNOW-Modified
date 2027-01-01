@@ -307,6 +307,7 @@ priv fn negotiate_handoff(
     out.set("mjolnirUdpPort", if unified { std.json.Value.Null } else { std.json.Value.from_u64(local.mjolnir_port.to_u64()) })
     out.set_bool("unifiedSocket", unified)
     out.set_bool("bundleIce", bundle_ice)
+    if offered_bool(offer, "video[0].enableRtpNack", mut notes) is .Some(rtp_nack) { out.set_bool("rtpNack", rtp_nack) }
     out.set_str("videoPeerIp", video.ip)
     out.set_u64("videoPeerPort", video.port.to_u64())
     out.set_u64("videoPeerPortEnd", video.port_end.to_u64())

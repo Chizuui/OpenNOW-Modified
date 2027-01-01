@@ -228,6 +228,9 @@ const MAX_REORDER_WINDOW: usize = 2_048;
 // Keep the wait exceptional and bounded, but long enough for a retransmission to beat an IDR
 // reset. This adds latency only while a sequence gap is open; the normal path still drains at once.
 const MJOLNIR_REORDER_DEQUEUE_TIMEOUT: Duration = Duration::from_millis(52);
+// Without retransmission only reordering can fill a gap, and waiting delays the request for a
+// recovery frame. The official client waits 8 or 16 ms then, depending on the connection type.
+const REORDER_TIMEOUT_WITHOUT_NACK: Duration = Duration::from_millis(16);
 // The replay filter must be at least as deep as the reorder/NACK window. The old 64-packet bitmap
 // rejected valid retransmissions after roughly 10 ms on a high-bitrate stream, guaranteeing that
 // every NACK eventually degraded into a keyframe reset.
@@ -1446,6 +1449,8 @@ pub struct NvstVideoConfig {
     /// False when the seat expects DTLS as the first datagram on the bundle port and
     /// never answers STUN there. The bundle then sends no ICE checks and no NATT pings.
     bundle_ice: bool,
+    /// False when the seat's offer turned RTP retransmission off.
+    rtp_nack: bool,
     codec: NvstVideoCodec,
     audio_track: Option<NvstAudioTrack>,
     microphone_available: bool,
@@ -1796,6 +1801,7 @@ impl NvstVideoConfig {
             });
         }
         let bundle_ice = optional_bool(object, "bundleIce")?.unwrap_or(true);
+        let rtp_nack = optional_bool(object, "rtpNack")?.unwrap_or(true);
         let hid_device_mask = optional_u32(object, "hidDeviceMask")?.unwrap_or(0);
         let stun_credentials = if ping_version == Some(6) || remote_dtls_fingerprint.is_some() {
             Some(NvstStunCredentials {
@@ -1887,6 +1893,7 @@ impl NvstVideoConfig {
             mjolnir_udp_port,
             unified_socket,
             bundle_ice,
+            rtp_nack,
             hid_device_mask,
             codec,
             audio_track,
@@ -3690,6 +3697,7 @@ struct RtpReorderBuffer {
     packets: BTreeMap<u64, RtpPacket>,
     max_packets: usize,
     gap_wait: Option<(u64, Instant)>,
+    gap_timeout: Duration,
 }
 
 struct ReorderResult {
@@ -3709,6 +3717,7 @@ impl RtpReorderBuffer {
             packets: BTreeMap::new(),
             max_packets,
             gap_wait: None,
+            gap_timeout: MJOLNIR_REORDER_DEQUEUE_TIMEOUT,
         }
     }
 
@@ -3794,8 +3803,7 @@ impl RtpReorderBuffer {
             let gap_exceeded_window = first_available.saturating_sub(expected)
                 >= self.max_packets as u64
                 || self.packets.len() >= self.max_packets;
-            let gap_timed_out =
-                now.saturating_duration_since(gap_started) >= MJOLNIR_REORDER_DEQUEUE_TIMEOUT;
+            let gap_timed_out = now.saturating_duration_since(gap_started) >= self.gap_timeout;
             if !gap_exceeded_window && !gap_timed_out {
                 break;
             }
@@ -4300,6 +4308,7 @@ struct FecReorderBuffer {
     blocks: BTreeMap<u64, FecBlock>,
     completed_through: Option<u64>,
     shard_len: usize,
+    gap_timeout: Duration,
 }
 
 impl FecReorderBuffer {
@@ -4308,6 +4317,7 @@ impl FecReorderBuffer {
             blocks: BTreeMap::new(),
             completed_through: None,
             shard_len: video_packet_size + NVST_FEC_RTP_HEADER_ALLOWANCE,
+            gap_timeout: MJOLNIR_REORDER_DEQUEUE_TIMEOUT,
         }
     }
 
@@ -4416,7 +4426,7 @@ impl FecReorderBuffer {
             if let Some(expected) = self.completed_through
                 && base > expected
             {
-                if now.saturating_duration_since(head.arrived_at) < MJOLNIR_REORDER_DEQUEUE_TIMEOUT
+                if now.saturating_duration_since(head.arrived_at) < self.gap_timeout
                     && base.saturating_sub(expected) < MAX_REORDER_WINDOW as u64
                     && self.blocks.len() < MAX_PENDING_FEC_BLOCKS
                 {
@@ -4485,7 +4495,7 @@ impl FecReorderBuffer {
                 .blocks
                 .last_key_value()
                 .map_or(0, |(&last_base, _)| last_base.saturating_sub(base));
-            if now.saturating_duration_since(stalled_since) < MJOLNIR_REORDER_DEQUEUE_TIMEOUT
+            if now.saturating_duration_since(stalled_since) < self.gap_timeout
                 && block_span < MAX_REORDER_WINDOW as u64
                 && self.blocks.len() < MAX_PENDING_FEC_BLOCKS
             {
@@ -4642,8 +4652,12 @@ impl NvstVideoReceiver {
         let srtcp = (!config.rtcp_on_sctp)
             .then(|| SrtcpSender::from_material(&config.srtp))
             .flatten();
-        let reorder = RtpReorderBuffer::new(config.reorder_window_packets);
-        let fec_reorder = FecReorderBuffer::new(config.video_packet_size);
+        let mut reorder = RtpReorderBuffer::new(config.reorder_window_packets);
+        let mut fec_reorder = FecReorderBuffer::new(config.video_packet_size);
+        if !config.rtp_nack {
+            reorder.gap_timeout = REORDER_TIMEOUT_WITHOUT_NACK;
+            fec_reorder.gap_timeout = REORDER_TIMEOUT_WITHOUT_NACK;
+        }
         let assembler = VideoAccessUnitAssembler::new(config.codec, config.max_access_unit_bytes);
         Self {
             config,
@@ -4957,8 +4971,11 @@ impl NvstVideoReceiver {
     ) -> Vec<NvstReceiveEvent> {
         self.fec_repaired_packets += result.fec_repaired as u64;
         let mut events = Vec::new();
-        for (first_missing_index, last_missing_index) in
-            result.nack.into_iter().chain(result.later_nacks)
+        for (first_missing_index, last_missing_index) in result
+            .nack
+            .into_iter()
+            .chain(result.later_nacks)
+            .filter(|_| self.config.rtp_nack)
         {
             self.config
                 .feedback
@@ -10721,6 +10738,20 @@ mod tests {
         assert_eq!(config.recovery_policy.stream_recovery_type, Some(2));
         handoff["recoveryPolicy"] = json!({"refPicInvalidation":"1"});
         assert!(NvstVideoConfig::from_legacy_handoff(&handoff, None).is_err());
+    }
+
+    #[test]
+    fn only_an_offer_that_refuses_retransmission_turns_it_off() {
+        let mut handoff = legacy_handoff();
+        for (offer, rtp_nack) in [
+            (Value::Null, true),
+            (json!(true), true),
+            (json!(false), false),
+        ] {
+            handoff["rtpNack"] = offer;
+            let config = NvstVideoConfig::from_legacy_handoff(&handoff, None).unwrap();
+            assert_eq!(config.rtp_nack, rtp_nack);
+        }
     }
 
     #[test]

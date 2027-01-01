@@ -323,8 +323,13 @@ struct TypedStream {
 
 impl TypedStream {
     fn new() -> Self {
+        Self::with_rtp_nack(true)
+    }
+
+    fn with_rtp_nack(rtp_nack: bool) -> Self {
         let mut config = config();
         config.reorder_window_packets = DEFAULT_REORDER_WINDOW;
+        config.rtp_nack = rtp_nack;
         Self {
             feedback: config.feedback(),
             crypto: test_srtp(&config),
@@ -1042,6 +1047,31 @@ fn consecutive_damaged_frames_share_one_nack_window() {
         stream.stats(),
         "rfiSent=0 rfiDropped=1 rfiRecoveredI=1 rfiRecoveredIntraRefresh=0 rfiRecoveredRefPicI=0 rfiIdrBackstop=0"
     );
+}
+
+#[test]
+fn a_seat_without_retransmission_gets_the_recovery_request_after_16_ms() {
+    let ms = Duration::from_millis;
+    let mut stream = TypedStream::with_rtp_nack(false);
+    assert_eq!(stream.fec_frame(1, 2, ms(0)), [(1, true, true)]);
+    stream.damaged_fec_frame(2, ms(0));
+    assert!(stream.fec_frame(3, 1, ms(1)).is_empty());
+    let first = stream.origin + ms(1);
+    assert_eq!(stream.feedback.take_nack(first, None), None);
+
+    assert!(stream.poll(ms(16)).is_empty());
+    assert_eq!(gaps(&stream.poll(ms(17))), [(7, 7)]);
+    assert_eq!(stream.feedback.frame_invalidation.take(), Some((2, 2)));
+
+    // A packet lost together with its whole frame, and a stream without FEC, wait as long.
+    assert!(stream.fec_frame(5, 1, ms(20)).is_empty());
+    assert!(stream.poll(ms(35)).is_empty());
+    assert_eq!(gaps(&stream.poll(ms(36))).len(), 1);
+    let mut plain = TypedStream::with_rtp_nack(false);
+    plain.frames(typed_frame(0, 1, 2, 0x65), ms(0));
+    plain.frames(typed_frame(2, 3, 1, 0x41), ms(0));
+    assert!(plain.poll(ms(15)).is_empty());
+    assert_eq!(gaps(&plain.poll(ms(16))), [(1, 1)]);
 }
 
 #[test]
