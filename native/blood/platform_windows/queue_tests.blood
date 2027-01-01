@@ -29,6 +29,12 @@ test "drops the oldest value when full" {
     assert q.try_pop() == .Some(3)
 }
 
+test "a quarter second network burst keeps its reference chain" {
+    let q = BoundedQueue.new<i32>(ADAPTIVE_VIDEO_QUEUE_CAPACITY)
+    defer BoundedQueue.release(move q)
+    for frame in 0..15 { assert push_video(q, frame.to_i32()) == .Some(.Queued) }
+}
+
 test "video overflow discards the pending reference chain" {
     let q = BoundedQueue.new<i32>(2)
     defer BoundedQueue.release(move q)

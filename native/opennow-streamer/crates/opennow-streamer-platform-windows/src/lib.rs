@@ -40,10 +40,15 @@ pub use format::{
 };
 pub use queue::{CompressedAdmit, GapAdmit, PushOutcome, ReferenceGap, admit_compressed_frame};
 
-/// Burst allowance for adaptive video delivery. The decoded presenter uses
-/// the same bound and trims stale frames before presentation, keeping latency
-/// low without treating ordinary game-FPS fluctuations as decoder loss.
-pub const ADAPTIVE_VIDEO_QUEUE_CAPACITY: usize = 7;
+/// Burst allowance for compressed video, about 270 ms at 60 FPS. A network gap
+/// releases its frames at once and the decoder clears them in a few
+/// milliseconds each, while an overflow costs the chain and a keyframe wait.
+pub const ADAPTIVE_VIDEO_QUEUE_CAPACITY: usize = 16;
+
+/// Decoded frames waiting for the presenter, which shows the newest. Each one
+/// holds a surface of the decoder's pool.
+#[cfg(windows)]
+pub(crate) const DECODED_VIDEO_QUEUE_CAPACITY: usize = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]

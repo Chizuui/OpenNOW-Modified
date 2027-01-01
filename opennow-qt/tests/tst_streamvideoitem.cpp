@@ -10,6 +10,7 @@
 
 #include <QGuiApplication>
 #include <QClipboard>
+#include <QElapsedTimer>
 #include <QKeySequence>
 #include <QBuffer>
 #include <QJsonDocument>
@@ -21,6 +22,8 @@
 #include <QQuickWindow>
 #include <QScreen>
 #include <QSGSimpleRectNode>
+#include <QRunnable>
+#include <QSemaphore>
 #include <QSignalSpy>
 #include <QTest>
 #include <QWheelEvent>
@@ -28,7 +31,9 @@
 
 #include <atomic>
 #include <algorithm>
+#include <chrono>
 #include <memory>
+#include <thread>
 
 #if QT_CONFIG(vulkan) && __has_include(<vulkan/vulkan.h>)
 #include <vulkan/vulkan.h>
@@ -297,6 +302,8 @@ class StreamVideoItemTest final : public QObject
             callbacks.event_callback(reinterpret_cast<const std::uint8_t *>(bytes.constData()),
                                      bytes.size(), callbacks.user_data);
         }
+
+        static void deliverFrame() { callbacks.frame_available_callback(callbacks.user_data); }
 
         ~CursorSession() { StreamVideoItem::setNativeStreamRuntime(nullptr); }
 
@@ -3776,6 +3783,154 @@ private slots:
         }
         StreamVideoItem::setNativeStreamRuntime(nullptr);
     }
+
+#if defined(Q_OS_WIN)
+private:
+    // Qt Test would run a slot as a test.
+private slots:
+    void decodedFramesAreDrawnWhileTheGuiThreadIsBusy()
+    {
+        if (QGuiApplication::platformName() == QStringLiteral("offscreen"))
+            QSKIP("The offscreen platform plugin does not create a QRhi.");
+        CursorSession session;
+        QVERIFY(session.start());
+        StreamVideoItem item(std::make_unique<MacPointerCapture>(), false, session.window.contentItem());
+        const auto callback = std::make_shared<TestRenderCallback>();
+        item.setRenderCallback(callback);
+        item.setSize(session.window.size());
+        QTRY_VERIFY(callback->frameCount.load() > 0);
+        CursorSession::deliverFrame();
+        QTest::qWait(200);
+
+        // This thread stays away from its event loop for the whole loop.
+        const int before = callback->frameCount.load();
+        for (int sent = 0; sent < 10; ++sent) {
+            std::thread(CursorSession::deliverFrame).join();
+            QTest::qSleep(50);
+        }
+        const int drawn = callback->frameCount.load() - before;
+        QVERIFY2(drawn >= 8 && drawn <= 10, qPrintable(QString::number(drawn)));
+    }
+
+    void aDecodedFrameCostsOnePresent_data()
+    {
+        QTest::addColumn<bool>("renderThread");
+        QTest::newRow("GUI thread") << false;
+        QTest::newRow("render thread") << true;
+    }
+
+    void aDecodedFrameCostsOnePresent()
+    {
+        QFETCH(bool, renderThread);
+        if (QGuiApplication::platformName() == QStringLiteral("offscreen"))
+            QSKIP("The offscreen platform plugin does not create a QRhi.");
+        CursorSession session;
+        QVERIFY(session.start());
+        StreamVideoItem item(std::make_unique<MacPointerCapture>(), false, session.window.contentItem());
+        const auto callback = std::make_shared<TestRenderCallback>();
+        item.setRenderCallback(callback);
+        item.setSize(session.window.size());
+        QTRY_VERIFY(callback->frameCount.load() > 0);
+        if (!renderThread) session.runtime.setFrameWake({});
+        CursorSession::deliverFrame();
+        QTest::qWait(200);
+
+        std::atomic_int presents = 0;
+        connect(&session.window, &QQuickWindow::frameSwapped, &item, [&] { ++presents; }, Qt::DirectConnection);
+        QElapsedTimer clock;
+        clock.start();
+        std::thread decoder([] {
+            for (int sent = 0; sent < 180; ++sent) {
+                CursorSession::deliverFrame();
+                std::this_thread::sleep_for(std::chrono::microseconds(16'667));
+            }
+        });
+        while (clock.elapsed() < 3'000) QTest::qWait(10);
+        decoder.join();
+        qInfo("presents per second: %.1f", presents.load() * 1000.0 / double(clock.elapsed()));
+        QTest::qWait(100);
+        QVERIFY2(presents.load() > 60 && presents.load() <= 181, qPrintable(QString::number(presents.load())));
+    }
+
+    void aBusyRenderThreadHoldsOneFrameWakeAtMost()
+    {
+        if (QGuiApplication::platformName() == QStringLiteral("offscreen"))
+            QSKIP("The offscreen platform plugin does not create a QRhi.");
+        CursorSession session;
+        QVERIFY(session.start());
+        StreamVideoItem item(std::make_unique<MacPointerCapture>(), false, session.window.contentItem());
+        const auto callback = std::make_shared<TestRenderCallback>();
+        item.setRenderCallback(callback);
+        item.setSize(session.window.size());
+        QTRY_VERIFY(callback->frameCount.load() > 0);
+        CursorSession::deliverFrame();
+        QTest::qWait(200);
+
+        QSemaphore entered, leave;
+        session.window.scheduleRenderJob(QRunnable::create([&] { entered.release(); leave.acquire(); }),
+                                         QQuickWindow::NoStage);
+        QVERIFY(entered.tryAcquire(1, 5'000));
+        const int before = callback->frameCount.load();
+        CursorSession::deliverFrame();
+        const auto queued = StreamVideoItem::s_frameWakeJob;
+        QVERIFY(!queued.expired());
+        for (int sent = 0; sent < 50; ++sent) CursorSession::deliverFrame();
+        const bool same = queued.lock() == StreamVideoItem::s_frameWakeJob.lock();
+        leave.release();
+        QVERIFY(same);
+        QTRY_VERIFY(queued.expired());
+        QTRY_VERIFY(callback->frameCount.load() > before);
+        const int drawn = callback->frameCount.load();
+        CursorSession::deliverFrame();
+        QTRY_VERIFY(callback->frameCount.load() > drawn);
+    }
+
+    void frameWakesSurviveHiddenMinimizedAndDestroyedWindows()
+    {
+        if (QGuiApplication::platformName() == QStringLiteral("offscreen"))
+            QSKIP("The offscreen platform plugin does not create a QRhi.");
+        CursorSession session;
+        QVERIFY(session.start());
+        std::unique_ptr<StreamVideoItem> item(new StreamVideoItem(
+            std::make_unique<MacPointerCapture>(), false, session.window.contentItem()));
+        const auto callback = std::make_shared<TestRenderCallback>();
+        item->setRenderCallback(callback);
+        item->setSize(session.window.size());
+        QTRY_VERIFY(callback->frameCount.load() > 0);
+        CursorSession::deliverFrame();
+        QTest::qWait(50);
+
+        std::atomic_bool stop = false;
+        std::thread decoder([&] { while (!stop.load()) { CursorSession::deliverFrame(); std::this_thread::yield(); } });
+        const auto finish = qScopeGuard([&] { stop.store(true); decoder.join(); });
+        const auto draws = [&] {
+            const int before = callback->frameCount.load();
+            return QTest::qWaitFor([&] { return callback->frameCount.load() > before + 2; }, 5'000);
+        };
+        QVERIFY(draws());
+        session.window.showMinimized();
+        QTest::qWait(100);
+        session.window.showNormal();
+        QVERIFY(draws());
+        for (int round = 0; round < 8; ++round) {
+            session.window.hide();
+            session.window.show();
+            QVERIFY(draws());
+            auto other = std::make_unique<QQuickWindow>();
+            other->resize(320, 240);
+            other->show();
+            item->setParentItem(other->contentItem());
+            QVERIFY(draws());
+            // Destroyed while visible, in one round with the item still in it.
+            if (round % 2) item->setParentItem(session.window.contentItem());
+            other.reset();
+            item->setParentItem(session.window.contentItem());
+            QVERIFY(draws());
+        }
+        item.reset();
+        QTest::qWait(50);
+    }
+#endif
 
     void decodedResizeKeepsItemAndCaptureGeometry_data()
     {

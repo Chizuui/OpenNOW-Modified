@@ -274,6 +274,18 @@ mod tests {
     }
 
     #[test]
+    fn a_quarter_second_network_burst_keeps_its_reference_chain() {
+        let queue = BoundedQueue::new(crate::ADAPTIVE_VIDEO_QUEUE_CAPACITY);
+        for frame in 0..15 {
+            assert_eq!(
+                queue.push_or_clear_on_overflow(frame, false, |_| false),
+                Ok(PushOutcome::Queued)
+            );
+        }
+        assert_eq!(queue.len(), 15);
+    }
+
+    #[test]
     fn video_overflow_discards_the_pending_reference_chain() {
         let queue = BoundedQueue::new(2);
         assert_eq!(

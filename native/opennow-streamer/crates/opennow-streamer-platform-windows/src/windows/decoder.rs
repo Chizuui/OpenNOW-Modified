@@ -54,7 +54,7 @@ use crate::aperture::VideoAperture;
 use crate::decoder_color::{ColorDescriptors, Descriptor};
 use crate::queue::BoundedQueue;
 use crate::{
-    ADAPTIVE_VIDEO_QUEUE_CAPACITY, BackendEvent, EncodedVideoFrame, Subsystem, VideoChromaFormat,
+    BackendEvent, DECODED_VIDEO_QUEUE_CAPACITY, EncodedVideoFrame, Subsystem, VideoChromaFormat,
     VideoChromaSiting, VideoCodec, VideoColorMatrix, VideoColorPrimaries, VideoFormat,
     VideoPixelFormat, VideoTransferFunction, WindowsDecoderMode,
 };
@@ -429,7 +429,7 @@ impl Decoder {
             self.aperture,
             self.negotiated_format.pixel_format,
         )?;
-        if decoded_frames.len() == ADAPTIVE_VIDEO_QUEUE_CAPACITY {
+        if decoded_frames.len() == DECODED_VIDEO_QUEUE_CAPACITY {
             decoded_frames.pop_front();
             let _ = event_queue.push(BackendEvent::QueueOverflow(Subsystem::VideoPresentation));
         }

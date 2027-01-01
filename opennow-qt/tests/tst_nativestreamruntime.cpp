@@ -1168,6 +1168,43 @@ private slots:
         QVERIFY(runtime.shutdown());
     }
 
+    void frameWakeNeedsNoGuiThreadAfterTheFirstFrame()
+    {
+        NativeStreamRuntime runtime(fakeApi());
+        QSignalSpy frames(&runtime, &NativeStreamRuntime::frameAvailable);
+        std::atomic_int wakes = 0;
+        QThread *wakeThread = nullptr;
+        bool taken = true;
+        runtime.setFrameWake([&] { ++wakes; wakeThread = QThread::currentThread(); return taken; });
+        QVERIFY(runtime.start());
+        const QJsonObject start{{QStringLiteral("type"), QStringLiteral("start")},
+                                {QStringLiteral("id"), QStringLiteral("session")}};
+        const QJsonObject other{{QStringLiteral("type"), QStringLiteral("hello")},
+                                {QStringLiteral("id"), QStringLiteral("other")}};
+        // The GUI thread opens every session with its first frame.
+        QVERIFY(runtime.send(start));
+        QCOMPARE(wakes, 0);
+        QTRY_COMPARE(frames.size(), 3);
+
+        // fakeSend delivers a frame from its own thread; no event loop runs here.
+        QVERIFY(runtime.send(other));
+        QCOMPARE(wakes, 1);
+        QVERIFY(wakeThread != runtime.thread());
+        QCoreApplication::processEvents();
+        QCOMPARE(frames.size(), 3);
+
+        taken = false;
+        QVERIFY(runtime.send(other));
+        QTRY_COMPARE(frames.size(), 4);
+        QCOMPARE(wakes, 2);
+
+        runtime.setFrameWake({});
+        QVERIFY(runtime.send(other));
+        QTRY_COMPARE(frames.size(), 5);
+        QCOMPARE(wakes, 2);
+        QVERIFY(runtime.shutdown());
+    }
+
     void discardsPresentationErrorsFromAnEarlierSession()
     {
         NativeStreamRuntime runtime(fakeApi());

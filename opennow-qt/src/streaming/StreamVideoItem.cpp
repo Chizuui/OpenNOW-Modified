@@ -4,6 +4,7 @@
 #include "input/platform/MacPointerCapture.h"
 #include "input/platform/WindowsWindowMoveLoop.h"
 #include "streaming/NativeStreamRuntime.h"
+#include "streaming/rendering/HdrOutput.h"
 #include "streaming/rendering/NativeStreamRenderCallback.h"
 #include "streaming/rendering/StreamSenderPacer.h"
 
@@ -12,6 +13,7 @@
 #include <QMetaObject>
 #include <QQmlEngine>
 #include <QQuickWindow>
+#include <QRunnable>
 #include <QThread>
 
 #include <algorithm>
@@ -74,8 +76,13 @@ StreamVideoItem::StreamVideoItem(std::unique_ptr<MacPointerCapture> pointerCaptu
         if (gap < 35'000'000 || !isVisible() || !s_nativeRuntime
             || now - m_guiStallLoggedNs < 500'000'000) return;
         m_guiStallLoggedNs = now;
-        s_nativeRuntime->logRenderDiagnostic(QStringLiteral("gui-stall ms=%1 frame-generation=%2x")
-            .arg(double(gap - 10'000'000) / 1e6, 0, 'f', 1).arg(m_frameGenerationFactor));
+        // The age of the last video swap tells whether the picture stopped as well.
+        s_nativeRuntime->logRenderDiagnostic(
+            QStringLiteral("gui-stall ms=%1 frame-generation=%2x last-swap-ms=%3")
+                .arg(double(gap - 10'000'000) / 1e6, 0, 'f', 1).arg(m_frameGenerationFactor)
+                .arg(m_renderCallback
+                    ? m_renderCallback->swapStats().value(QStringLiteral("sinceLastSwapMs")).toDouble()
+                    : 0.0, 0, 'f', 1));
     });
     m_senderFrameTimer.setSingleShot(true);
     m_senderFrameTimer.setTimerType(Qt::PreciseTimer);
@@ -115,6 +122,9 @@ StreamVideoItem::StreamVideoItem(std::unique_ptr<MacPointerCapture> pointerCaptu
         setRenderCallback(createNativeStreamRenderCallback(s_nativeRuntime));
         connect(s_nativeRuntime, &NativeStreamRuntime::frameAvailable,
                 this, &StreamVideoItem::requestFrame);
+        // The window goes away after this, while the decoder may still deliver a frame.
+        connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this,
+                &StreamVideoItem::dropFrameWake);
         connect(s_nativeRuntime, &NativeStreamRuntime::cursorUpdated,
                 this, &StreamVideoItem::applyRemoteCursor);
         connect(s_nativeRuntime, &NativeStreamRuntime::runningChanged, this, [this] {
@@ -168,6 +178,8 @@ StreamVideoItem::~StreamVideoItem()
     disconnect(m_frameUpdateConnection);
     disconnect(m_frameBeginConnection);
     disconnect(m_afterRenderingConnection);
+    disconnect(m_frameWakeConnection);
+    dropFrameWake();
     releaseInput();
     if (s_nativeRuntime && s_nativeRuntime->running()) {
         bool rawInput = false;
@@ -340,6 +352,7 @@ void StreamVideoItem::setFrameGenerationFactor(int factor)
     else m_frameStatsTimer.stop();
     emit frameGenerationChanged();
     emit frameGenerationStatsChanged();
+    syncFrameWake();
     update();
 }
 
@@ -386,12 +399,14 @@ void StreamVideoItem::updateSwapGate()
         pushSwapGate();
     }
     syncGuiStallProbe();
+    syncFrameWake();
 }
 
 void StreamVideoItem::syncSwapGate()
 {
     m_swapGateSource = currentSwapGateSource();
     syncGuiStallProbe();
+    syncFrameWake();
     pushSwapGate();
 }
 
@@ -402,6 +417,40 @@ void StreamVideoItem::syncGuiStallProbe()
     m_guiStallLastNs = 0;
     if (active) m_guiStallProbe.start();
     else m_guiStallProbe.stop();
+}
+
+// A frame that waits for the GUI thread is late by whatever that thread is doing, and an
+// item update makes that thread wait for VSync in turn. The render thread can repaint the
+// synchronized scene alone: the video node takes the newest decoded frame in prepare().
+// Only the window is used outside the GUI thread, and dropFrameWake() runs before it goes.
+void StreamVideoItem::syncFrameWake()
+{
+#if defined(Q_OS_WIN)
+    dropFrameWake();
+    s_frameWakeJob.reset();
+    auto *target = window();
+    // Generated frames are paced from the GUI thread.
+    if (!s_nativeRuntime || !target || !m_swapGateSource.isEmpty() || !m_renderCallback
+        || m_frameGenerationFactor >= 2) return;
+    s_nativeRuntime->setFrameWake([target] {
+        if (HdrOutput::renderState().mode != HdrOutput::Sdr) return false;
+        if (!s_frameWakeJob.expired()) return true;
+        // Owned by the job, so a job that Qt drops without running it frees the slot as well.
+        const auto job = std::make_shared<int>();
+        s_frameWakeJob = job;
+        target->scheduleRenderJob(QRunnable::create([target, job, poster = QThread::currentThreadId()] {
+            if (QThread::currentThreadId() != poster) return target->update();
+            // The basic render loop has no render thread and runs the job in place.
+            QMetaObject::invokeMethod(target, [target, job] { target->update(); }, Qt::QueuedConnection);
+        }), QQuickWindow::NoStage);
+        return true;
+    });
+#endif
+}
+
+void StreamVideoItem::dropFrameWake()
+{
+    if (s_nativeRuntime) s_nativeRuntime->setFrameWake({});
 }
 
 int StreamVideoItem::upscalingSharpness() const
@@ -468,7 +517,11 @@ void StreamVideoItem::connectFrameSwaps()
     disconnect(m_frameUpdateConnection);
     disconnect(m_frameBeginConnection);
     disconnect(m_afterRenderingConnection);
+    disconnect(m_frameWakeConnection);
     if (!window() || !m_renderCallback) return;
+    // Emitted while the GUI thread waits for the render thread to let go of the window.
+    m_frameWakeConnection = connect(window(), &QQuickWindow::sceneGraphAboutToStop,
+                                    this, &StreamVideoItem::dropFrameWake, Qt::DirectConnection);
     const std::weak_ptr<StreamVideoRenderCallback> callback = m_renderCallback;
     m_frameBeginConnection = connect(window(), &QQuickWindow::beforeFrameBegin, this,
                                      [callback, target = window()] {

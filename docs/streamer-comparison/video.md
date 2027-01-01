@@ -64,9 +64,9 @@ Official also has named profiles, AI prefilter, HUD sharpness, and upscaling. Op
 2. ANNOUNCE viewport, fps, bitrate, NACK, FEC 20–35%, packet size 1280 (OpenNOW reduces it for the video route's interface MTU only when that route uses a detected VPN).
 3. `NvstVideoReceiver` unprotects SRTP, reorders up to 1024 packets, waits up to 52 ms for a gap, NACKs, and assembles access units from the GS header. Socket timer polls drain expired reorder/FEC gaps even when no further packet arrives.
 4. Keyframe rules. H.264 NAL type 5. H.265 IRAP 16–21. AV1 SOF header byte `[3]==2`.
-5. `MediaSink` encoded video queue capacity 2. Overflow marks desync and requests a keyframe. Windows MF overflow uses `push_or_clear_on_overflow`, which dumps the whole reference chain.
+5. `MediaSink` encoded video queue holds a quarter second of frames (15 at 60 fps). The Windows decode queue behind it holds 16, so a burst that the first queue accepts also fits the second. Overflow without a queued keyframe drops the whole reference chain and requests a keyframe.
 6. Media Foundation decode. Hardware MFTs first, then the Microsoft D3D11-aware MFT. NVIDIA and AMD often only expose that Microsoft DXVA2 MFT. `MF_LOW_LATENCY=1`. Output NV12 or P010.
-7. Present. Flip-discard, 2 buffers, waitable latency object, max latency 1, `DXGI_PRESENT_ALLOW_TEARING` when available. Not vsync-locked. Letterbox with `fit_rect`.
+7. Present. The desktop app draws the video inside Qt's scene and presents on Qt's render thread: max latency 1, VSync on for a fixed-refresh display. On Windows the decoder wakes that render thread directly, so a busy GUI thread does not hold a decoded frame. The standalone presenter (`graphics.rs`) uses its own flip-discard swapchain with 2 buffers, a waitable latency object and `DXGI_PRESENT_ALLOW_TEARING`.
 8. `PresentationClock` ignores GFN RTP timestamps. H.265 and AV1 group timestamps, so the clock learns arrival cadence instead.
 
 Live GFN video is Mjolnir.
@@ -86,6 +86,25 @@ From `geronimo.log` and `debug.log` on 2026-08-30:
 7. NACK wait 52 ms, 1024 packets, 2048 pending, 3 retries, 4 ms backoff. Dynamic FEC on. This session recovered 0 FEC packets and used 639 of 677 NACKed packets.
 
 UI window starts with vsync on. Streaming immediately sets vsync 0 and `DXGI_PRESENT_ALLOW_TEARING`. The session logged 438096 missed vsyncs. That count matches vsync-off present, not 438k stalls.
+
+## Measured on Windows
+
+Intel UHD, 1080p60 HEVC at 10 Mbps without B-frames, 2027-01-01. The PC was busy with other work, so compare rows with each other, not with an idle machine.
+
+**Media Foundation against direct D3D11VA.** The official client drives `ID3D11VideoDecoder` itself. Replaying the exact decoder buffers of our MFT without the MFT, 3 rounds of 40 s each, gives the same picture and nearly the same time. The MFT returned one frame for every submitted frame.
+
+| | MFT | Direct |
+|---|---|---|
+| Submit to frame, median | 0.5 to 0.9 ms | 0.4 to 0.9 ms |
+| Submit to finished picture, median | 1.9 to 4.2 ms | 1.7 to 2.0 ms |
+| CPU outside the D3D11VA calls, mean | 0.2 to 0.3 ms | 0.02 to 0.03 ms |
+| Submit to frame, worst | 260 ms | 204 ms |
+
+The worst frames sit inside the driver calls in both. A bitstream parser and picture buffer of our own for three codecs would buy well under 1 ms, so OpenNOW keeps the MFT.
+
+**Presentation.** An item update makes the GUI thread wait for the render thread, which waits for VSync. With the GUI thread blocked for 80 ms every second, the old path held the picture for 3953 ms in 48 s and the render-thread wake for 591 ms. Input that passes through the GUI thread reached its handler within 0.3 ms at p95 instead of up to 12 ms. Without a stall both paths draw equally well, one present per frame. Frame generation, HDR output and the other platforms still request frames from the GUI thread.
+
+**Decode queue.** With 7 entries every burst of 10 or more frames overflowed. With 16, bursts up to 15 pass and drain in 12 to 17 ms. In the logged sessions the queue was empty in 805 of 806 samples, so the larger bound adds no delay to a normal stream.
 
 ## Recovery
 

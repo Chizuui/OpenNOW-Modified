@@ -46,8 +46,9 @@ use ::windows::core::{IUnknown, Interface};
 
 use crate::queue::BoundedQueue;
 use crate::{
-    ADAPTIVE_VIDEO_QUEUE_CAPACITY, BackendError, BackendEvent, EncodedVideoFrame, PushOutcome,
-    Subsystem, VideoFormat, VideoPixelFormat, VideoTransferFunction, WindowsDecoderMode,
+    ADAPTIVE_VIDEO_QUEUE_CAPACITY, BackendError, BackendEvent, DECODED_VIDEO_QUEUE_CAPACITY,
+    EncodedVideoFrame, PushOutcome, Subsystem, VideoFormat, VideoPixelFormat,
+    VideoTransferFunction, WindowsDecoderMode,
 };
 
 use super::color::input_color_space;
@@ -918,7 +919,7 @@ impl D3d11FrameProducer {
         let encoded = Arc::new(BoundedQueue::new(ADAPTIVE_VIDEO_QUEUE_CAPACITY));
         let events = Arc::new(BoundedQueue::new(64));
         let decoded = Arc::new(Mutex::new(VecDeque::with_capacity(
-            ADAPTIVE_VIDEO_QUEUE_CAPACITY,
+            DECODED_VIDEO_QUEUE_CAPACITY,
         )));
         let decoder_generation = Arc::new(AtomicU64::new(1));
         let stopping = Arc::new(AtomicBool::new(false));
@@ -1150,7 +1151,7 @@ fn run_decoder_worker(
                             let mut ready = decoded
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            let discarded = if ready.len() == ADAPTIVE_VIDEO_QUEUE_CAPACITY {
+                            let discarded = if ready.len() == DECODED_VIDEO_QUEUE_CAPACITY {
                                 ready.pop_front()
                             } else {
                                 None

@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 
 class NativeStreamRuntime final : public QObject
@@ -138,6 +139,10 @@ public:
     };
     [[nodiscard]] UpstreamProgress upstreamProgress() const;
     [[nodiscard]] bool inputAllowed() const;
+    // Takes frame notifications over from the GUI thread once it has delivered the first one.
+    // Runs on the decoder thread and returns false to leave a frame to the GUI thread. The old
+    // function is not running any more when this returns.
+    void setFrameWake(std::function<bool()> wake);
     [[nodiscard]] bool serverCursorComposited() const;
     [[nodiscard]] bool defaultRelativeMouse() const;
     [[nodiscard]] const OpenNowStreamerVulkanDevice *vulkanDevice() const;

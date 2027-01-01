@@ -220,6 +220,8 @@ private:
     void updateSwapGate();
     void syncSwapGate();
     void syncGuiStallProbe();
+    void syncFrameWake();
+    void dropFrameWake();
     [[nodiscard]] QString currentSwapGateSource() const;
     void pushSwapGate();
     [[nodiscard]] static QRect cursorConfinementRect(const QRect &viewport, bool rawRelative);
@@ -235,6 +237,8 @@ private:
     [[nodiscard]] static quint8 mouseButton(Qt::MouseButton button);
 
     static QPointer<NativeStreamRuntime> s_nativeRuntime;
+    // The repaint the decoder has queued on the render thread, if it has not run yet.
+    inline static std::weak_ptr<int> s_frameWakeJob;
 
     QSize m_videoSize;
     QSize m_requestedVideoSize;
@@ -272,6 +276,7 @@ private:
     QMetaObject::Connection m_frameUpdateConnection;
     QMetaObject::Connection m_frameBeginConnection;
     QMetaObject::Connection m_afterRenderingConnection;
+    QMetaObject::Connection m_frameWakeConnection;
     QPointer<QQuickWindow> m_inputWindow;
     bool m_captureActive = false;
     bool m_relativeMouse = false;

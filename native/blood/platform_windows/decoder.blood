@@ -79,7 +79,7 @@ fn DecodedFrames.pop_newest(mut q: DecodedFrames) -> Option<DecodedVideoFrame> {
 
 /// Adds a frame and returns the oldest one when that had to go to make room.
 fn DecodedFrames.admit(mut q: DecodedFrames, move frame: DecodedVideoFrame) -> Option<DecodedVideoFrame> {
-    let oldest = if q.frames.len() >= ADAPTIVE_VIDEO_QUEUE_CAPACITY { q.pop_front() } else { .None }
+    let oldest = if q.frames.len() >= DECODED_VIDEO_QUEUE_CAPACITY { q.pop_front() } else { .None }
     q.frames.push(move frame)
     oldest
 }

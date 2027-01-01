@@ -177,6 +177,8 @@ struct NativeStreamRuntime::CallbackState final
     bool accepting = true;
     bool drainScheduled = false;
     bool framePending = false;
+    bool frameDelivered = false;
+    std::function<bool()> frameWake;
     quint64 rumbleEpoch = 0;
 };
 
@@ -196,6 +198,7 @@ struct NativeStreamRuntime::Private {
     std::shared_mutex handleMutex;
     OpenNowStreamer *handle = nullptr;
     std::shared_ptr<CallbackState> callbackState;
+    std::function<bool()> frameWake;
     QString lastError;
     bool streaming = false;
     bool streamSessionActive = false;
@@ -576,6 +579,7 @@ bool NativeStreamRuntime::start()
 
     auto callbacks = std::make_shared<CallbackState>();
     callbacks->target = this;
+    callbacks->frameWake = d->frameWake;
     OpenNowStreamerConfig config{};
     config.abi_version = OPENNOW_STREAMER_FFI_ABI_VERSION;
     config.struct_size = sizeof(config);
@@ -611,6 +615,14 @@ bool NativeStreamRuntime::start()
     setLastError({});
     emit runningChanged();
     return true;
+}
+
+void NativeStreamRuntime::setFrameWake(std::function<bool()> wake)
+{
+    d->frameWake = std::move(wake);
+    if (!d->callbackState) return;
+    const std::lock_guard lock(d->callbackState->mutex);
+    d->callbackState->frameWake = d->frameWake;
 }
 
 bool NativeStreamRuntime::serverCursorComposited() const
@@ -677,6 +689,7 @@ bool NativeStreamRuntime::sendBytes(const QByteArray &command)
             if (d->callbackState) {
                 const std::lock_guard lock(d->callbackState->mutex);
                 d->rumbleStartEpoch = d->callbackState->rumbleEpoch;
+                d->callbackState->frameDelivered = false;
             }
             d->inputAuthorizationPending = true;
             emit cursorStateReset();
@@ -1158,6 +1171,7 @@ void NativeStreamRuntime::enqueueFrameAvailable(CallbackState *state)
     {
         const std::lock_guard lock(state->mutex);
         if (!state->accepting) return;
+        if (state->frameWake && state->frameDelivered && state->frameWake()) return;
         state->framePending = true;
         if (!state->drainScheduled) {
             state->drainScheduled = true;
@@ -1207,6 +1221,7 @@ void NativeStreamRuntime::drainCallbacks(const std::shared_ptr<CallbackState> &s
         dropped = std::exchange(state->dropped, 0);
         rumbleEpoch = state->rumbleEpoch;
         framePending = std::exchange(state->framePending, false);
+        state->frameDelivered |= framePending;
         reschedule = !state->pending.isEmpty() || state->framePending;
         if (!reschedule) state->drainScheduled = false;
     }

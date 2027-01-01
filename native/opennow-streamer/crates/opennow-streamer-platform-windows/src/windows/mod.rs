@@ -44,8 +44,9 @@ use ::windows::Win32::System::Threading::{
 use ::windows::core::w;
 
 use crate::{
-    ADAPTIVE_VIDEO_QUEUE_CAPACITY, BackendConfig, BackendError, BackendEvent, CapabilityProbe,
-    Control, LifecycleState, Shared, Subsystem, VideoCodec, WindowsDecoderMode, WindowsGraphicsApi,
+    BackendConfig, BackendError, BackendEvent, CapabilityProbe, Control,
+    DECODED_VIDEO_QUEUE_CAPACITY, LifecycleState, Shared, Subsystem, VideoCodec,
+    WindowsDecoderMode, WindowsGraphicsApi,
 };
 
 use self::audio::AudioRenderer;
@@ -568,7 +569,7 @@ impl Worker {
             controls,
             graphics,
             decoder,
-            decoded_video: VecDeque::with_capacity(ADAPTIVE_VIDEO_QUEUE_CAPACITY),
+            decoded_video: VecDeque::with_capacity(DECODED_VIDEO_QUEUE_CAPACITY),
             presentation_clock,
             first_frame_presented: false,
             audio: Some(audio),
