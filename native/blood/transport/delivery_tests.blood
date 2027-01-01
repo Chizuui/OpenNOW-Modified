@@ -570,7 +570,7 @@ test "truncated native bitmaps do not trigger handoff" {
     provide { protocol.log.LogSink } {
         let capture = NvstCursorCapture {}
         capture.activate(ORIGIN)
-        for length in 0u8..8 {
+        for length in 0u8..6 {
             let bytes: Vec<u8> = Vec.filled(4 + length.to_u64(), 0)
             bytes[0] = 0x10
             bytes[1] = 0x01
@@ -594,17 +594,37 @@ test "notification hands off once and stops enable retries" {
     }
 }
 
-test "bitmap notification hands off without synthesizing shape or mode" {
+test "bitmap notification hands off as a visible cursor" {
     provide { protocol.log.LogSink } {
         let capture = NvstCursorCapture {}
         capture.activate(ORIGIN)
-        let messages = server_cursor_messages(hex("10010800deadbeef00000000"))
+        let messages = server_cursor_messages(hex("10010600deadbeef0000"))
         assert messages.len() == 1
-        assert messages[0].normalized is .None
-        assert messages[0].visible is .None
+        assert messages[0].normalized == .Some(hex("01010000000000"))
+        assert messages[0].confined is .None
         capture.notify(ORIGIN)
         assert capture.update(ORIGIN, { command => assert command == .Capture { enabled: false }; true })
     }
+}
+
+test "system and bitmap cursors reach the platform with their placement" {
+    let system = server_cursor_messages(hex("0f010900010000000c80168001"))
+    assert system[0].normalized == .Some(hex("000100000000000c801680000001"))
+    // Id 7, four image bytes, hotspot (3, 5), position, confined, 125%.
+    let sent = server_cursor_messages(hex("10011700070000000400000003000500424d01020c801680017d00"))
+    let picture = hex("01010305000800516b304241673d3d0c8016807d0001")
+    assert sent[0].normalized == .Some(picture.clone())
+    let images = CursorImages {}
+    assert images.resolve(.Some(7), picture.clone()) == picture
+    // Only the id: the picture and its scale come from before.
+    let known = server_cursor_messages(hex("10010b000700000000000900080000"))
+    assert known[0].confined == .Some(false)
+    let shape = hex("0101000000000009000800000000")
+    assert known[0].normalized == .Some(shape.clone())
+    assert images.resolve(.Some(7), shape.clone()) == hex("01010305000800516b304241673d3d090008007d0000")
+    assert images.resolve(.Some(8), shape.clone()) == shape
+    // An image without room for its hotspot is corrupt.
+    assert server_cursor_messages(hex("100108000700000004000000")).is_empty()
 }
 
 test "silent host falls back after bounded enable retries" {

@@ -123,6 +123,22 @@ The limit has a cost. A window of 4096 bytes per round trip is less than a
 less than 30 ms and at most by 50 ms in the simulation. 8 KiB avoids this up to
 120 ms, but keys then wait several times longer after a loss.
 
+OpenNOW does not copy the official 4 ms collection of mouse motion. In the simulation it
+cut the packets to a third, but it delayed motion on good links and did not clearly help on
+bad ones. Each mouse count waited this many milliseconds beyond the one-way delay (median /
+95th percentile):
+
+| Link | Sent at once | Collected for 4 ms |
+|---|---|---|
+| 10 to 60 ms, clean | 0 / 0 | 1 / 3 |
+| 90 ms, clean | 0 / 8 | 1 / 3 |
+| 120 ms, clean | 2 / 43 | 2 / 21 |
+| 40 ms, 1% loss | 3 / 5 | 4 / 7 |
+| 40 ms, 3% loss | 4 / 44 | 4 / 27 |
+| 60 ms, 3% loss | 4 / 68 | 5 / 71 |
+| 120 ms, 2% loss | 6 / 136 | 5 / 113 |
+| 40 ms, 8% loss | 4 / 137 | 5 / 189 |
+
 `nvst_input_latency_tests.rs` runs the real encoder, queue and SCTP stack over a
 simulated link with a virtual clock and holds these limits.
 

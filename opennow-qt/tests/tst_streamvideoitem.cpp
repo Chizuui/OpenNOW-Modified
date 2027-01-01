@@ -4641,6 +4641,52 @@ private slots:
         QVERIFY(!item.m_pendingRelativeMouse.has_value());
     }
 
+    void nativeBitmapCursorUnlocksThePointerAndKeepsItsTransparency()
+    {
+        // A 1x2 32-bit BI_RGB file, bottom row first: half-transparent blue, then clear.
+        const auto bmp = QByteArray::fromHex(
+            "424d3e000000000000003600000028000000010000000200000001002000000000000800000000000000"
+            "000000000000000000000000" "ff000080" "00000000");
+        const auto encoded = bmp.toBase64();
+        auto message = QByteArray::fromHex("0101000100");
+        message.append(static_cast<char>(encoded.size()));
+        message.append('\0');
+        message.append(encoded);
+        message.append(QByteArray::fromHex("00800080640000"));
+
+        StreamVideoItem item(std::make_unique<MacPointerCapture>(), false, nullptr);
+        item.applyRemoteCursor(QByteArray::fromHex("0000"));
+        QVERIFY(item.relativeMouse());
+        item.applyRemoteCursor(message);
+        QVERIFY(!item.relativeMouse());
+        QVERIFY(item.pointerMayLeaveWindow());
+        QCOMPARE(item.m_remoteCursor.shape(), Qt::BitmapCursor);
+        QCOMPARE(item.m_remoteCursor.hotSpot(), QPoint(0, 1));
+        const auto image = item.m_remoteCursor.pixmap().toImage();
+        QCOMPARE(image.size(), QSize(1, 2));
+        QCOMPARE(qAlpha(image.pixel(0, 0)), 0);
+        QCOMPARE(image.pixelColor(0, 1), QColor(0, 0, 255, 128));
+        // The same picture while the game confines the pointer.
+        message.back() = '\1';
+        item.applyRemoteCursor(message);
+        QVERIFY(!item.pointerMayLeaveWindow());
+        message.back() = '\0';
+        item.applyRemoteCursor(message);
+        QVERIFY(item.pointerMayLeaveWindow());
+        // The hidden message of a real session carries only its ID.
+        item.applyRemoteCursor(QByteArray::fromHex("00000000000000"));
+        QVERIFY(item.relativeMouse());
+        QVERIFY(!item.pointerMayLeaveWindow());
+        // A manual unlock holds through the short shows that Arknights: Endfield sends.
+        item.togglePointerLock();
+        item.applyRemoteCursor(message);
+        QVERIFY(!item.relativeMouse());
+        QVERIFY(!item.pointerMayLeaveWindow());
+        item.applyRemoteCursor(QByteArray::fromHex("00000000000000"));
+        QVERIFY(!item.relativeMouse());
+        QVERIFY(!item.pointerMayLeaveWindow());
+    }
+
     void deferredBitmapCursorRetainsItsShapeAndHotspot()
     {
         QPixmap image(8, 8);

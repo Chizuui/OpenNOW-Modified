@@ -28,6 +28,8 @@ linear struct BundleInput {
     codec: NvstInputCodec = NvstInputCodec {}
     delivery: NvstInputDelivery
     cursor: NvstCursorCapture = NvstCursorCapture {}
+    cursor_images: CursorImages = CursorImages {}
+    cursor_lines: u64 = 0
     sony: hid.HidSession
     rich_slots: u16 = 0
     generic: hid.GenericSession
@@ -105,6 +107,9 @@ fn BundleInput.submit(mut i: BundleInput, w: ReceiverWorker, mut rtc: webrtc.Rtc
         outcome
     })
     if move reply is .Some(waiting) { waiting.answer(result.is_ok()) }
+    if result.is_ok() && bytes.len() >= 12 && std.bytes.load_u32_le(bytes, 0) == INPUT_MOUSE_SETTINGS {
+        protocol.log.log_async("INFO", "nvst-input", "mouseSettings acceleration=${std.bytes.load_u32_be(bytes, 4)} speed=${std.bytes.load_u32_be(bytes, 8)}")
+    }
     let .Err(error) = move result else { return }
     match error {
         .Encoding(reason) => protocol.log.LogSink.stderr("NVST input packet rejected: $reason")
@@ -348,9 +353,14 @@ fn BundleInput.receive_cursor(mut i: BundleInput, w: ReceiverWorker, channels: N
         i.cursor.notify(std.perf.now_ns())
         let cursor_id = if message.cursor_id is .Some(n) { "Some($n)" } else { "None" }
         let position = if message.position is .Some((x, y)) { "Some(($x, $y))" } else { "None" }
-        let visible = if message.visible is .Some(v) { "Some($v)" } else { "None" }
-        protocol.log.LogSink.stderr("NVST cursor wire rx: channel=$label id=ChannelId(${id.value}) command=0x${hex_u16(message.command)} offset=${message.start} cursorId=$cursor_id position=$position visible=$visible bytes=${message.end - message.start} raw=${diagnostic_hex(bytes[message.start..message.end], 512)}")
-        if move message.normalized.take() is .Some(cursor) {
+        let confined = if message.confined is .Some(v) { "Some($v)" } else { "None" }
+        protocol.log.LogSink.stderr("NVST cursor wire rx: channel=$label id=ChannelId(${id.value}) command=0x${hex_u16(message.command)} offset=${message.start} cursorId=$cursor_id position=$position confined=$confined bytes=${message.end - message.start} raw=${diagnostic_hex(bytes[message.start..message.end], 512)}")
+        if i.cursor_lines < CURSOR_LOG_LINES {
+            i.cursor_lines += 1
+            protocol.log.log_async("INFO", "nvst-cursor", "command=0x${hex_u16(message.command)} id=$cursor_id confined=$confined bytes=${message.end - message.start}")
+        }
+        if move message.normalized.take() is .Some(shape) {
+            let cursor = i.cursor_images.resolve(message.cursor_id, move shape)
             protocol.log.LogSink.stderr("NVST cursor dispatch: source=$label type=${cursor[0]} id=${cursor[1]} bytes=${cursor.len()} raw=${diagnostic_hex(cursor, 512)}")
             w.emit(.Cursor { message: move cursor })
         }

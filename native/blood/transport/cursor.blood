@@ -4,6 +4,8 @@ namespace transport
 const CURSOR_RETRY_INTERVAL_NS: u64 = 250_000_000
 const MAX_CURSOR_ATTEMPTS: u64 = 8
 const SILENT_HOST_TIMEOUT_NS: u64 = 3_000_000_000
+/// Cursor changes logged per session: enough to see how a game uses its cursor.
+const CURSOR_LOG_LINES: u64 = 200
 
 pub fn valid_cursor_channel_message(bytes: [u8]) -> bool {
     if bytes.len() < 7 || bytes[0] > 1 { return false }
@@ -27,11 +29,103 @@ pub struct NvstServerCursorMessage {
     pub end: u64
     pub cursor_id: Option<u32> = .None
     pub position: Option<(u16, u16)> = .None
-    pub visible: Option<bool> = .None
-    /// For the platform cursor: type, id, hotspot x and y, empty MIME type and image, then the
-    /// position if there is one. Id 0 selects locked input, so it is passed on as it came. A bitmap
-    /// cursor has its own pixel layout and none of this.
+    /// Whether the game keeps the pointer inside its window.
+    pub confined: Option<bool> = .None
+    /// For the platform cursor: type, id, hotspot x and y, empty MIME type, the image in base64, then
+    /// the placement if there is a position. A system cursor's id 0 selects locked input, so it is
+    /// passed on as it came. A bitmap cursor always counts as visible.
     pub normalized: Option<Vec<u8>> = .None
+}
+
+/// What follows a cursor's shape: x and y, whether the game confines the pointer, and the remote
+/// display scale in percent.
+@derive(Copy)
+struct CursorPlacement { position: Option<(u16, u16)> = .None, confined: Option<bool> = .None, scale_percent: u16 = 0 }
+
+priv fn cursor_placement(bytes: [u8]) -> CursorPlacement {
+    let placement = CursorPlacement {}
+    let at: u64 = 0
+    if bytes.len() >= 4 {
+        placement.position = .Some((std.bytes.load_u16_le(bytes, 0), std.bytes.load_u16_le(bytes, 2)))
+        at = 4
+    }
+    if bytes.len() > at {
+        if bytes[at] <= 1 { placement.confined = .Some(bytes[at] == 1) }
+        if bytes.len() >= at + 3 { placement.scale_percent = std.bytes.load_u16_le(bytes, at + 1) }
+    }
+    placement
+}
+
+/// Position, scale (0 when unknown) and, when known, confinement. The platform format cannot carry
+/// the last two without a position.
+fn CursorPlacement.append_to(p: CursorPlacement, mut out: Vec<u8>) {
+    let .Some((x, y)) = p.position else { return }
+    for value in [x, y, p.scale_percent] {
+        out.push((value & 0xff).to_u8())
+        out.push((value >> 8).to_u8())
+    }
+    if p.confined is .Some(confined) { out.push(if confined { 1 } else { 0 }) }
+}
+
+/// `0x0110`: id (u32), image length (u16), then, only with an image, two unused bytes, hotspot x and
+/// y (u16 each) and a BMP file; then the placement. No image means "the one sent before with this
+/// id", which [[CursorImages]] puts back.
+priv fn bitmap_cursor_message(payload: [u8], start: u64, end: u64) -> Option<NvstServerCursorMessage> {
+    let image_length = std.bytes.load_u16_le(payload, 4).to_u64()
+    if image_length > 0 && payload.len() < 12 { return .None }
+    let image_start: u64 = if image_length > 0 { 12 } else { 6 }
+    let image_end = std.num.min(image_start + image_length, payload.len())
+    // The platform format holds 64 KiB of base64, so a picture over 48 KiB (about 110x110) shows as
+    // an arrow. Widen that length field if a game needs more.
+    let image = std.enc.base64_str(payload[image_start..image_end], .Standard)
+    if image.len() > 0xffff { image = "" }
+    // The id here only picks the fallback shape: an arrow.
+    let normalized: Vec<u8> = [1, 1, 0, 0, 0, (image.len() & 0xff).to_u8(), (image.len() >> 8).to_u8()]
+    if image_length > 0 {
+        normalized[2] = std.num.min(std.bytes.load_u16_le(payload, 8), 0xff).to_u8()
+        normalized[3] = std.num.min(std.bytes.load_u16_le(payload, 10), 0xff).to_u8()
+    }
+    normalized.push_bytes(std.bytes.of_str(image))
+    let placement = cursor_placement(payload[image_end..])
+    placement.append_to(mut normalized)
+    .Some(NvstServerCursorMessage {
+        command: COMMAND_BITMAP_CURSOR, start, end, cursor_id: .Some(std.bytes.load_u32_le(payload, 0)),
+        position: placement.position, confined: placement.confined, normalized: .Some(move normalized)
+    })
+}
+
+const CURSOR_HEADER: u64 = 7
+
+struct CursorImage { shape: Vec<u8>, scale: (u8, u8) }
+
+/// The bitmap cursors of this session. The server sends a picture once and then only its id.
+pub struct CursorImages { known: Map<u32, CursorImage> = Map.new() }
+
+/// Keeps the picture of a platform cursor message, or puts back the one that belongs to `id`.
+pub fn CursorImages.resolve(mut c: CursorImages, id: Option<u32>, move message: Vec<u8>) -> Vec<u8> {
+    let .Some(key) = id else { return message }
+    if message[0] != 1 { return message }
+    let image_end = CURSOR_HEADER + std.bytes.load_u16_le(message, 5).to_u64()
+    let scaled = message.len() >= image_end + 6
+    if image_end > CURSOR_HEADER {
+        // Starts over instead of evicting; no game is known to have this many.
+        if c.known.len() >= 1024 { c.known.clear() }
+        c.known.put(key, CursorImage {
+            shape: message.view_of()[..image_end].to_vec()
+            scale: if scaled { (message[image_end + 4], message[image_end + 5]) } else { (0, 0) }
+        })
+        return message
+    }
+    if (try c.known.get(key)) is .Ok(image) {
+        if scaled {
+            message[image_end + 4] = image.scale.0
+            message[image_end + 5] = image.scale.1
+        }
+        let out = image.shape.clone()
+        out.push_bytes(message.view_of()[CURSOR_HEADER..])
+        return out
+    }
+    message
 }
 
 pub fn server_cursor_messages(bytes: [u8]) -> Vec<NvstServerCursorMessage> {
@@ -44,17 +138,16 @@ pub fn server_cursor_messages(bytes: [u8]) -> Vec<NvstServerCursorMessage> {
         let payload = bytes[start + 4..end]
         if command == COMMAND_SYSTEM_CURSOR && payload.len() >= 4 {
             let id = std.bytes.load_u32_le(payload, 0)
-            let update = NvstServerCursorMessage { command, start, end, cursor_id: .Some(id) }
-            if payload.len() >= 8 { update.position = .Some((std.bytes.load_u16_le(payload, 4), std.bytes.load_u16_le(payload, 6))) }
-            if payload.len() > 8 { update.visible = .Some(payload[8] != 0) }
+            let placement = cursor_placement(payload[4..])
+            let update = NvstServerCursorMessage { command, start, end, cursor_id: .Some(id), position: placement.position, confined: placement.confined }
             if id <= 0xff {
                 let normalized: Vec<u8> = [0, id.to_u8(), 0, 0, 0, 0, 0]
-                if payload.len() >= 8 { normalized.push_bytes(payload[4..8]) }
+                placement.append_to(mut normalized)
                 update.normalized = .Some(move normalized)
             }
             updates.push(move update)
-        } else if command == COMMAND_BITMAP_CURSOR && payload.len() >= 8 {
-            updates.push(NvstServerCursorMessage { command, start, end })
+        } else if command == COMMAND_BITMAP_CURSOR && payload.len() >= 6 {
+            if bitmap_cursor_message(payload, start, end) is .Some(update) { updates.push(move update) }
         }
         start = end
     }

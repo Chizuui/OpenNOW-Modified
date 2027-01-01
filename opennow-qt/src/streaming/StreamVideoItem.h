@@ -77,6 +77,7 @@ public:
         qsizetype imageLength = 0;
         std::optional<QPoint> normalizedPosition;
         qreal scale = 1.0;
+        std::optional<bool> confined;
     };
 
     explicit StreamVideoItem(QQuickItem *parent = nullptr);
@@ -216,6 +217,7 @@ private:
     void connectFrameSwaps();
     void releaseInput();
     void releaseQtMouseButtons();
+    [[nodiscard]] bool pointerMayLeaveWindow() const;
     void updateCursorConfinement();
     void updateSwapGate();
     void syncSwapGate();
@@ -288,6 +290,8 @@ private:
     bool m_remoteCursorKnown = false;
     bool m_serverCursorComposited = true;
     bool m_remoteCursorVisible = false;
+    // Only NVST reports whether the game keeps the pointer in its window. Without a report it stays in.
+    bool m_remoteCursorConfined = true;
     QCursor m_remoteCursor;
     std::optional<bool> m_pendingRelativeMouse;
     std::optional<bool> m_manualRelativeMouse;

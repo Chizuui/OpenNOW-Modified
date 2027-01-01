@@ -6,6 +6,8 @@ This is why aim feels different.
 
 Official GFN and OpenNOW both use SDL plus a dedicated Windows Raw Input thread. Official then tells the host how to interpret those deltas with a type 10 mouse-settings frame. OpenNOW sends the same frame, encoded from the decompiled serializer.
 
+Both clients send raw counts while the pointer is locked and the position of the Windows pointer while it is not. The difference that remains in the locked mode is delay, not distance: see [What a move of the mouse becomes](#what-a-move-of-the-mouse-becomes).
+
 Every official focus change in `geronimo.log` sends `accel=0, speed=10`. Session start also logs `Disabling session mouse acceleration`. OpenNOW's proven activation chain sends enable-input, cursor capture `0x0308`, cursor tracking `0x030d`, and window state 19. Official also sends type 10 whenever its settings source or values change and again on upstream ready. In raw-relative mode the Windows values are the local `SPI_GETMOUSE` acceleration flag and `SPI_GETMOUSESPEED`, so official is not always `accel=0`. See [features.md](features.md).
 
 OpenNOW publishes the same values from the embedded capture owner and sends them on change and after every input-ready. How the seat applies them is unverified.
@@ -21,6 +23,24 @@ OpenNOW publishes the same values from the embedded capture owner and sends them
 **Feature type 8.** Track remote cursor image. OpenNOW `COMMAND_TRACK_REMOTE_CURSOR_IMAGE` `0x030d`. Official logs enable type 8 once the session is ready.
 
 **`tune_relative_mouse`.** OpenNOW client-side scale and optional accel, applied only to type 7, at packet build time. Sensitivity default 1.0. Acceleration default 1.0, which is a no-op. The 150% setting on `dx=100` becomes 160. `OnceLock` means the first env read wins until process restart.
+
+## What a move of the mouse becomes
+
+Static analysis of `Geronimo.dll` (`SDLCursorManager`, `RawInputController`) gives the official rules:
+
+| Situation | Official pointer | Sent |
+|---|---|---|
+| Fullscreen, focused, game cursor hidden (system cursor id 0) | locked | `RAWMOUSE.lLastX` / `lLastY` unchanged |
+| Game cursor visible and confined | `ClipCursor` to the video | position from `GetCursorPos` |
+| Game cursor visible, not confined | free | position from `GetCursorPos` |
+| Windowed | never locked | position from `GetCursorPos` |
+| One of the apps in `disableUnadjustedMovementForAppIds` | hidden and confined instead of locked | position from `GetCursorPos` |
+
+"Unadjusted movement" means raw counts. They are the default, and the list names the exceptions. The shell enters fullscreen when the stream starts, so the locked row is the usual one for a game that hides its cursor, in its menus as well as for its camera. Only a position carries the speed and acceleration that the player set in Windows. For raw counts the client sends these settings along (type 25) and leaves the curve to the seat. Whether the seat applies it is unverified.
+
+With the default speed of 10 and "Enhance pointer precision" off, all of these agree: 1, 5, 20 and 100 counts are 1, 5, 20 and 100 pixels of the 1080p desktop, in both clients. In a window smaller than the stream, locked motion looks slower by that ratio in OpenNOW, and the official client does not lock there.
+
+A cursor that the game draws itself is part of the video and trails the hand by a full round trip in both clients. F8 shows the local pointer, which does not trail, but a game that reads raw motion then sees only positions, so its camera does not turn, and its own cursor stays visible in the video next to the local one.
 
 ## How OpenNOW captures
 
@@ -81,7 +101,7 @@ From `geronimo.log` and `debug.log`:
 | Session accel disable | Never logged | `Disabling session mouse acceleration` at start |
 | `mouseSensitivity` | Qt env, 0.1–3, default 1. Console UI only | Not persisted |
 | `mouseAcceleration` | Env 1–150, default 1. No Qt slider | Not persisted |
-| `mouseMovementFlags` | Hardcoded 0 | Not in `customProfile` |
+| `mouseMovementFlags` | Hardcoded 0 | 0: the `StreamingFeatures` constructor clears it and the request builder never sets it |
 | `nativeCursorOverlay` | Local show/hide | Official hides remote and draws local SDL cursor |
 | `relativeMouseInput` | Acceptance attestation only | Not a setting |
 
@@ -103,10 +123,10 @@ NVST wrap is `COMMAND_REMOTE_INPUT` `0x0206`. Absolute encode injects flags `0x0
 ## Why it feels different
 
 1. **Host curve.** OpenNOW now sends the official type 10 settings. The frame is serializer-derived rather than captured, and its effect on the seat is unverified.
-2. **Client curve.** OpenNOW can scale type 7 before send. Official logs imply raw counts.
+2. **Client curve.** OpenNOW can scale type 7 before send; at the defaults it does not. Official never does.
 3. **i16 split.** A large HID burst becomes several type-7 packets. Official may keep a wider delta.
 4. **Foreground filter.** The embedded Windows capture binds Raw Input ownership to the Qt window and pauses capture while an overlay owns input. Official's async thread is also focus-scoped, but it restarts on window state 19 and resends alternate settings.
-5. **Binary cursor mode.** Official has visible-unlocked, visible-warped, and hidden-locked. OpenNOW has hidden versus visible. Custom bitmap id 0 stays visible.
+5. **Cursor mode.** OpenNOW also locks in a window, where the official client sends positions. Both lock only for system cursor id 0; a bitmap cursor is always visible. On Windows both confine a visible cursor only when the game does.
 6. **Qt owns pointer state** while the embedded Raw Input controller owns relative motion. Official may keep lock inside `RawInputController`.
 7. **Drain stalls.** Encode and SCTP share the NVST event thread. A hitch batches then bursts. Motion that SCTP cannot take yet is merged, so a burst is one move with the full distance. The 300 ms unordered lifetime exists because ordered PR-SCTP already felt like delayed catch-up.
 
