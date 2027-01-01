@@ -165,6 +165,7 @@ fn FeedbackState.flush_telemetry(mut st: FeedbackState, s: SessionScope) needs {
     )
     let network = SessionLink.network_metrics()
     let (jitter, loss): (Option<f64>, Option<f64>) = match network { .Some(m) => (.Some(m.jitter_ms), .Some(m.loss_percent)), .None => (.None, .None) }
+    out.set("gameFramesPerSecond", measured(SessionLink.game_fps()))
     out.set("pingMs", measured(SessionLink.ping_ms()))
     out.set("jitterMs", measured(jitter))
     out.set("packetLossPercent", measured(loss))

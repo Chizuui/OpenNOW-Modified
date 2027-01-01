@@ -565,66 +565,113 @@ priv fn ControlRig.release(move r: ControlRig) {
     std.sync.Channel.release(move events)
 }
 
-priv fn ControlRig.take(mut r: ControlRig, bytes: [u8]) -> bool { r.feedback.receive_server_control(bytes, mut r.diagnostics, r.sink) }
+priv fn ControlRig.take(mut r: ControlRig, bytes: [u8]) -> bool needs { protocol.log.LogSink } { r.feedback.receive_server_control(bytes, mut r.diagnostics, r.sink) }
 priv fn ControlRig.warned(r: ControlRig) -> bool { r.feedback.with({ mut f => f.idle_warning_active }) }
 
 test "an idle warning and its expiry change state without ending the session" {
-    let r = ControlRig.new()
-    defer r.release()
-    assert !r.take(server_command(0x104, [60, 0, 0, 0])) && r.warned()
-    assert r.events.try_recv() == .Ok(.SessionTimer { timer: NvstSessionTimer { timer_type: 4, seconds_left: 60, active: true } })
-    assert !r.take(server_command(0x105, [0, 0, 0, 0])) && !r.warned()
-    assert r.events.try_recv() == .Ok(.SessionTimer { timer: NvstSessionTimer { timer_type: 5, seconds_left: 0, active: false } })
-    assert r.diagnostics == ServerControlDiagnostics {}
-    assert !r.take(server_command(0x104, [0, 0, 0, 0])) && r.warned()
+    provide { std.sys.SystemStdio, protocol.log.LogSink } {
+        let r = ControlRig.new()
+        defer r.release()
+        assert !r.take(server_command(0x104, [60, 0, 0, 0])) && r.warned()
+        assert r.events.try_recv() == .Ok(.SessionTimer { timer: NvstSessionTimer { timer_type: 4, seconds_left: 60, active: true } })
+        assert !r.take(server_command(0x105, [0, 0, 0, 0])) && !r.warned()
+        assert r.events.try_recv() == .Ok(.SessionTimer { timer: NvstSessionTimer { timer_type: 5, seconds_left: 0, active: false } })
+        assert r.diagnostics == ServerControlDiagnostics {}
+        assert !r.take(server_command(0x104, [0, 0, 0, 0])) && r.warned()
+    }
 }
 
 test "a termination keeps the server's code and ends the session" {
-    let shutdown: Vec<u8> = [0, 1, 0, 2, 0xaa, 0xbb, 0, 0, 1, 4]
-    let failed: Vec<u8> = [0, 0, 0x80, 6]
-    let ignored: Vec<u8> = [0, 0, 1, 4]
-    let nothing: Vec<u8> = []
-    let no_reason: Option<u16> = .None
-    for (wire_code, records, shutdown_reason, reason, session_alive, extended_code) in [
-        (0x8003_0023u32, nothing.clone(), no_reason, 0x35u32, false, 0xc0f5_2003u32), (0x8003_0023, shutdown, .Some(0x104u16), 0x38, false, 0x8003_0007)
-        (0x8003_0023, failed, .Some(0x8006), 0x35, false, 0x8004_0010), (0x8004_0010, ignored, .None, 0x35, true, 0x8004_0010), (0xdead_beef, nothing, .None, 0x35, true, 0xdead_beef)
-    ] {
-        let r = ControlRig.new()
-        defer r.release()
-        r.feedback.with({ mut f => f.idle_warning_active = true })
-        let payload: Vec<u8> = []
-        payload.push_u32_be(wire_code)
-        payload.push_bytes(records)
-        assert r.take(server_command(0x109, payload)) && !r.warned()
-        let expected = NvstServerTermination { wire_code, shutdown_reason, reason, session_alive, extended_code }
-        assert !expected.resumable()
-        assert r.events.try_recv() == .Ok(.ServerTermination { termination: expected })
+    provide { std.sys.SystemStdio, protocol.log.LogSink } {
+        let shutdown: Vec<u8> = [0, 1, 0, 2, 0xaa, 0xbb, 0, 0, 1, 4]
+        let failed: Vec<u8> = [0, 0, 0x80, 6]
+        let ignored: Vec<u8> = [0, 0, 1, 4]
+        let nothing: Vec<u8> = []
+        let no_reason: Option<u16> = .None
+        for (wire_code, records, shutdown_reason, reason, session_alive, extended_code) in [
+            (0x8003_0023u32, nothing.clone(), no_reason, 0x35u32, false, 0xc0f5_2003u32), (0x8003_0023, shutdown, .Some(0x104u16), 0x38, false, 0x8003_0007)
+            (0x8003_0023, failed, .Some(0x8006), 0x35, false, 0x8004_0010), (0x8004_0010, ignored, .None, 0x35, true, 0x8004_0010), (0xdead_beef, nothing, .None, 0x35, true, 0xdead_beef)
+        ] {
+            let r = ControlRig.new()
+            defer r.release()
+            r.feedback.with({ mut f => f.idle_warning_active = true })
+            let payload: Vec<u8> = []
+            payload.push_u32_be(wire_code)
+            payload.push_bytes(records)
+            assert r.take(server_command(0x109, payload)) && !r.warned()
+            let expected = NvstServerTermination { wire_code, shutdown_reason, reason, session_alive, extended_code }
+            assert !expected.resumable()
+            assert r.events.try_recv() == .Ok(.ServerTermination { termination: expected })
+        }
     }
 }
 
 test "the feedback mode changes only for the first video stream" {
-    let r = ControlRig.new()
-    defer r.release()
-    for (stream, mode, enabled) in [(0u8, 0u8, false), (0, 1, true), (1, 0, true), (0, 99, false)] {
-        assert !r.take(server_command(0x112, [stream, 0, 0, 0, mode, 0, 0, 0]))
-        assert (r.feedback.with({ mut f => f.pacing_feedback_mode() }) == 1) == enabled
-        assert (r.feedback.presentation.config().feedback_mode == 1) == enabled
+    provide { std.sys.SystemStdio, protocol.log.LogSink } {
+        let r = ControlRig.new()
+        defer r.release()
+        for (stream, mode, enabled) in [(0u8, 0u8, false), (0, 1, true), (1, 0, true), (0, 99, false)] {
+            assert !r.take(server_command(0x112, [stream, 0, 0, 0, mode, 0, 0, 0]))
+            assert (r.feedback.with({ mut f => f.pacing_feedback_mode() }) == 1) == enabled
+            assert (r.feedback.presentation.config().feedback_mode == 1) == enabled
+        }
+        assert r.diagnostics.invalid_stream == 1 && r.events.try_recv().is_err()
     }
-    assert r.diagnostics.invalid_stream == 1 && r.events.try_recv().is_err()
+}
+
+/// Every field holds a different number, so a wrong offset reads a wrong one.
+priv fn server_qos_payload(version: u32, length: u64, game_fps: f64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for word in [7u32, 45_000, 23, 0, version, 91, 92, 93] { out.push_u32_le(word) }
+    out.push_u64_le(game_fps.to_bits())
+    for score in 1..=10 { out.push_u32_le((score.to_f32() / 10.0).to_bits()) }
+    out.truncate(length)
+    out
+}
+
+test "a server qos report gives the game rate only when it is complete" {
+    for (version, length) in [(1u32, 40u64), (2, 72), (3, 80), (4, 80)] {
+        let payload = server_qos_payload(version, length, 57.5)
+        assert server_qos_game_fps(payload) == .Some(57.5)
+        assert server_qos_game_fps(payload[..length - 1]) == .None
+    }
+    for length in 0u64..40 { assert server_qos_game_fps(server_qos_payload(1, length, 60.0)) == .None }
+    assert server_qos_game_fps(server_qos_payload(0, 80, 60.0)) == .None
+    let second_stream = server_qos_payload(3, 80, 60.0)
+    second_stream[12] = 1
+    assert server_qos_game_fps(second_stream) == .None
+    for fps in [0.0f64 / 0.0, 1.0 / 0.0, -1.0, 1_000.5] { assert server_qos_game_fps(server_qos_payload(3, 80, fps)) == .None }
+}
+
+test "server qos reports publish the game rate until it is stale" {
+    provide { std.sys.SystemStdio, protocol.log.LogSink } {
+        let r = ControlRig.new()
+        defer r.release()
+        assert r.feedback.with({ mut f => f.game_fps(std.perf.now_ns()) }) == .None
+        let bytes = server_command(0x113, [9u8; 6])
+        bytes.push_bytes(server_command(0x101, server_qos_payload(3, 80, 47.25)))
+        bytes.push_bytes(server_command(0x101, server_qos_payload(3, 79, 12.0)))
+        assert !r.take(bytes)
+        assert r.feedback.with({ mut f => f.game_fps(std.perf.now_ns()) }) == .Some(47.25)
+        assert r.feedback.with({ mut f => f.game_fps(std.perf.now_ns() + GAME_FPS_TIMEOUT_NS) }) == .None
+        assert r.diagnostics == ServerControlDiagnostics { server_qos: 2 } && r.events.try_recv().is_err()
+    }
 }
 
 test "unknown and malformed server commands are counted and end nothing" {
-    let r = ControlRig.new()
-    defer r.release()
-    let bytes = server_command(0x999, [1, 2, 3])
-    bytes.push_bytes(server_command(0x104, [0]))
-    bytes.push_bytes(server_command(0x112, [0u8; 8]))
-    assert !r.take(bytes)
-    assert r.diagnostics.unknown == 1 && r.diagnostics.last_unknown == .Some(0x999) && r.diagnostics.malformed == 1
-    assert r.feedback.with({ mut f => f.pacing_feedback_mode() }) == 0 && r.events.try_recv().is_err()
-    r.diagnostics.unknown = 0xffff_ffff_ffff_ffff
-    assert !r.take(server_command(0x999, []))
-    assert r.diagnostics.unknown == 0xffff_ffff_ffff_ffff
+    provide { std.sys.SystemStdio, protocol.log.LogSink } {
+        let r = ControlRig.new()
+        defer r.release()
+        let bytes = server_command(0x999, [1, 2, 3])
+        bytes.push_bytes(server_command(0x104, [0]))
+        bytes.push_bytes(server_command(0x112, [0u8; 8]))
+        assert !r.take(bytes)
+        assert r.diagnostics.unknown == 1 && r.diagnostics.last_unknown == .Some(0x999) && r.diagnostics.malformed == 1
+        assert r.feedback.with({ mut f => f.pacing_feedback_mode() }) == 0 && r.events.try_recv().is_err()
+        r.diagnostics.unknown = 0xffff_ffff_ffff_ffff
+        assert !r.take(server_command(0x999, []))
+        assert r.diagnostics.unknown == 0xffff_ffff_ffff_ffff
+    }
 }
 
 test "the selected ice pair's round trip comes first and is not refreshed by old answers" {
@@ -652,6 +699,17 @@ test "the selected ice pair's round trip comes first and is not refreshed by old
     assert f.ping_ms(later) == .Some(30.0) && responses == 0
     f.update_ice_ping(.Some(pair), mut responses, later)
     assert f.ping_ms(later) == .Some(0.0)
+}
+
+test "the control channels' ping keeps the lowest of a second and expires" {
+    let f = NvstFeedbackState {}
+    let at = 10 * webrtc.NS_PER_SEC
+    f.publish_sctp_ping(at, 60 * NS_PER_MS)
+    f.publish_sctp_ping(at + 500 * NS_PER_MS, 75 * NS_PER_MS)
+    assert f.sctp_ping_ms(at + 500 * NS_PER_MS) == .Some(60.0)
+    f.publish_sctp_ping(at + 1_000 * NS_PER_MS, 120 * NS_PER_MS)
+    assert f.sctp_ping_ms(at + 1_000 * NS_PER_MS) == .Some(120.0) && f.ping_ms(at) is .None
+    assert f.sctp_ping_ms(at + webrtc.NS_PER_SEC + STREAM_PING_TIMEOUT_NS) is .None
 }
 
 test "repeated ice answers do not count as new round trips" {

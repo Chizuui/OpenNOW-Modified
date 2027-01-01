@@ -146,6 +146,9 @@ trait NvstSessionResources {
     fn network_metrics(&self) -> Option<(f64, f64)> {
         None
     }
+    fn game_fps(&self) -> Option<f64> {
+        None
+    }
     fn socket_receive_bytes(&self) -> Option<u64> {
         None
     }
@@ -200,9 +203,14 @@ impl NvstSessionResources for ActiveNvstResources {
         self.feedback
             .ping_ms(now)
             .or_else(|| self.control_ping.ping_ms(now))
+            // The control connection does not survive a change of network; the stream does.
+            .or_else(|| self.feedback.sctp_ping_ms(now))
     }
     fn network_metrics(&self) -> Option<(f64, f64)> {
         self.feedback.recent_network_metrics(Instant::now())
+    }
+    fn game_fps(&self) -> Option<f64> {
+        self.feedback.game_fps(Instant::now())
     }
     fn socket_receive_bytes(&self) -> Option<u64> {
         Some(self.feedback.socket_receive_bytes())
@@ -2827,6 +2835,7 @@ fn flush_nvst_telemetry<R: NvstSessionResources>(
     let network = resources.network_metrics();
     payload.as_object_mut().unwrap().extend(
         json!({
+            "gameFramesPerSecond": resources.game_fps(),
             "pingMs": resources.ping_ms(),
             "jitterMs": network.map(|metrics| metrics.0),
             "packetLossPercent": network.map(|metrics| metrics.1),
@@ -3876,6 +3885,7 @@ mod tests {
     struct TestNvstResources {
         rumble: Arc<Mutex<[Option<NvstControllerRumble>; 4]>>,
         ping_ms: Option<f64>,
+        game_fps: Option<f64>,
         socket_bytes: Option<Arc<AtomicU64>>,
         frame_stage_timings: Option<FrameStageTimings>,
         decode_progress_policy: Option<DecodeProgressPolicy>,
@@ -3897,6 +3907,10 @@ mod tests {
         }
         fn ping_ms(&self) -> Option<f64> {
             self.ping_ms
+        }
+
+        fn game_fps(&self) -> Option<f64> {
+            self.game_fps
         }
 
         fn socket_receive_bytes(&self) -> Option<u64> {
@@ -4312,6 +4326,7 @@ mod tests {
             let sender = EventSender::unbounded(sender);
             let resources = TestNvstResources {
                 ping_ms,
+                game_fps: ping_ms,
                 ..Default::default()
             };
             let mut state = NvstMediaFeedbackState::new(true);
@@ -4335,6 +4350,8 @@ mod tests {
             assert_eq!(telemetry["type"], "telemetry");
             assert!(telemetry.get("pingMs").is_some());
             assert_eq!(telemetry["pingMs"], json!(ping_ms));
+            assert!(telemetry.get("gameFramesPerSecond").is_some());
+            assert_eq!(telemetry["gameFramesPerSecond"], json!(ping_ms));
             assert_eq!(telemetry["frameStageTimings"], json!(null));
         }
     }

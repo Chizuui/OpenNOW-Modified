@@ -288,6 +288,11 @@ test "structured_child_events_accumulate_redacted_acceptance_evidence" {
     assert value.get("sessionId").is_none()
     assert value.get("executable").is_none()
     assert value.get("processId").is_none()
+    for (reported, wanted) in [("57.5", Option<f64>.Some(57.5)), ("null", .None), ("1000.5", .None)] {
+        apply_telemetry(mut report, json("{\"type\":\"telemetry\",\"gameFramesPerSecond\":$reported}"))
+        let after = acceptance_value(report)
+        assert after.index("gameFramesPerSecond").as_f64() == wanted && after.index("framesPerSecond").as_f64() == .Some(59.8)
+    }
 }
 
 test "dynamic_surface_preserves_embedding_handle_and_normalizes_geometry" {

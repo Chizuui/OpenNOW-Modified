@@ -31,8 +31,9 @@ use thiserror::Error;
 use super::nvst_microphone::{MICROPHONE_QUEUE_CAPACITY, MicrophoneQueue};
 use super::nvst_network::is_vpn_interface;
 use super::nvst_server_control::{
-    ControlKeepaliveHealth, FramePacingFeedbackMode, NvstServerTermination, NvstSessionTimer,
-    ServerControlDiagnostics, ServerControlMessage, server_control_messages,
+    ControlKeepaliveHealth, FramePacingFeedbackMode, GAME_FPS_TIMEOUT, NvstServerTermination,
+    NvstSessionTimer, ServerControlDiagnostics, ServerControlMessage, log_first_game_fps_report,
+    server_control_messages, server_qos_game_fps,
 };
 use str0m::channel::ChannelId;
 use str0m::config::Fingerprint;
@@ -644,6 +645,8 @@ pub struct NvstFeedbackState {
     received_packets: AtomicU32,
     report_prior: Mutex<(u32, u32)>,
     recent_network_metrics: Mutex<RecentNetworkMetrics>,
+    sctp_ping: Mutex<Option<(Instant, Duration)>>,
+    game_fps: Mutex<Option<(Instant, f64)>>,
     bundle_receive_bytes: AtomicU64,
     authenticated_transport_ready: AtomicBool,
     video_receive_bytes: AtomicU64,
@@ -680,6 +683,8 @@ impl Default for NvstFeedbackState {
             received_packets: AtomicU32::new(0),
             report_prior: Mutex::new((0, 0)),
             recent_network_metrics: Mutex::new(RecentNetworkMetrics::default()),
+            sctp_ping: Mutex::new(None),
+            game_fps: Mutex::new(None),
             bundle_receive_bytes: AtomicU64::new(0),
             authenticated_transport_ready: AtomicBool::new(false),
             video_receive_bytes: AtomicU64::new(0),
@@ -764,6 +769,20 @@ impl NvstFeedbackState {
                         ));
                     } else {
                         diagnostics.invalid_stream = diagnostics.invalid_stream.saturating_add(1);
+                    }
+                }
+                Ok(ServerControlMessage::ServerQos(report)) => {
+                    let fps = server_qos_game_fps(report);
+                    if diagnostics.server_qos == 0 {
+                        log_first_game_fps_report("server_qos", fps, report);
+                    }
+                    diagnostics.server_qos = diagnostics.server_qos.saturating_add(1);
+                    if let Some(fps) = fps {
+                        *self
+                            .game_fps
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some((Instant::now(), fps));
                     }
                 }
                 Ok(ServerControlMessage::Unhandled) => {}
@@ -871,6 +890,29 @@ impl NvstFeedbackState {
         *sample
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((now, elapsed));
+    }
+
+    /// Keeps the lowest sample of a second: the server delays most acknowledgements a little.
+    fn publish_sctp_ping(&self, at: Instant, elapsed: Duration) {
+        let mut sample = self
+            .sctp_ping
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sample.is_none_or(|(kept_at, kept)| {
+            elapsed <= kept || at.saturating_duration_since(kept_at) >= Duration::from_secs(1)
+        }) {
+            *sample = Some((at, elapsed));
+        }
+    }
+
+    /// The round trip on the control channels. Less exact than `ping_ms`, but it lasts as long as
+    /// the stream does.
+    pub fn sctp_ping_ms(&self, now: Instant) -> Option<f64> {
+        self.sctp_ping
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .filter(|(at, _)| now.saturating_duration_since(*at) < STREAM_PING_TIMEOUT)
+            .map(|(_, elapsed)| elapsed.as_secs_f64() * 1000.0)
     }
 
     pub fn ping_ms(&self, now: Instant) -> Option<f64> {
@@ -1240,6 +1282,15 @@ impl NvstFeedbackState {
             .saturating_add(1);
         let loss = f64::from(report.cumulative_lost.max(0)) * 100.0 / f64::from(expected.max(1));
         Some((f64::from(report.jitter) / 90.0, loss.clamp(0.0, 100.0)))
+    }
+
+    /// The game's own frame rate as the server last reported it, not the rate of received video.
+    pub fn game_fps(&self, now: Instant) -> Option<f64> {
+        self.game_fps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .filter(|(at, _)| now.saturating_duration_since(*at) < GAME_FPS_TIMEOUT)
+            .map(|(_, fps)| fps)
     }
 
     pub fn recent_network_metrics(&self, now: Instant) -> Option<(f64, f64)> {
@@ -8224,13 +8275,16 @@ fn run_nvst_webrtc_bundle(
             }
         }
 
+        if let Some((at, elapsed)) = rtc.sctp_round_trip() {
+            feedback.publish_sctp_ping(at, elapsed);
+        }
         if now.duration_since(last_control_stats_log) >= Duration::from_secs(10) {
             let input_stats = input_delivery.snapshot();
             opennow_streamer_protocol::log::log_async(
                 "INFO",
                 "nvst-input",
                 &format!(
-                    "pendingMessages={} pendingBytes={} pendingTextMessages={} pendingTextBytes={} deferredWrites={} droppedMotion={} mergedMotion={} peakBufferedBytes={}",
+                    "pendingMessages={} pendingBytes={} pendingTextMessages={} pendingTextBytes={} deferredWrites={} droppedMotion={} mergedMotion={} peakBufferedBytes={} sctpPingMs={:?}",
                     input_stats.pending_messages,
                     input_stats.pending_bytes,
                     input_stats.pending_text_messages,
@@ -8239,13 +8293,14 @@ fn run_nvst_webrtc_bundle(
                     input_stats.dropped_motion,
                     input_stats.merged_motion,
                     std::mem::take(&mut peak_buffered_bytes),
+                    feedback.sctp_ping_ms(now),
                 ),
             );
             opennow_streamer_protocol::log::log_async(
                 "INFO",
                 "nvst-control",
                 &format!(
-                    "keepaliveFailures={} keepaliveConsecutiveFailures={} keepaliveRecoveries={} unknownCommands={} lastUnknownCommand={:?} malformedCommands={} invalidStreamCommands={}",
+                    "keepaliveFailures={} keepaliveConsecutiveFailures={} keepaliveRecoveries={} unknownCommands={} lastUnknownCommand={:?} malformedCommands={} invalidStreamCommands={} serverQosReports={} gameFps={:?}",
                     control_keepalive_health.failures,
                     control_keepalive_health.consecutive_failures,
                     control_keepalive_health.recoveries,
@@ -8253,6 +8308,8 @@ fn run_nvst_webrtc_bundle(
                     server_control_diagnostics.last_unknown,
                     server_control_diagnostics.malformed,
                     server_control_diagnostics.invalid_stream,
+                    server_control_diagnostics.server_qos,
+                    feedback.game_fps(now),
                 ),
             );
             opennow_streamer_protocol::log::log_async(

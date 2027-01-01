@@ -385,6 +385,9 @@ pub fn Rtc.channel_buffered_amount(r: Rtc, id: webrtc.channel.ChannelId) -> u64 
     r.sctp.buffered_amount(stream)
 }
 
+/// The newest round trip measured on the data channels, and when it was measured.
+pub fn Rtc.sctp_round_trip(r: Rtc) -> Option<(u64, u64)> { r.sctp.round_trip() }
+
 pub fn Rtc.channel_set_buffered_amount_low_threshold(mut r: Rtc, id: webrtc.channel.ChannelId, threshold: u64) {
     if r.open_stream_id(id) is .Some(stream) { r.sctp.set_buffered_amount_low_threshold(stream, threshold) }
 }

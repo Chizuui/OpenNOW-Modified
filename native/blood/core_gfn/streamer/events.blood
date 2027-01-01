@@ -67,6 +67,8 @@ priv fn apply_telemetry(mut s: Snapshot, message: core_app.json.Value) {
         s.input_unavailable_reason = text_at(message, "reason")
     } else if kind == "telemetry" {
         if metric(message, "framesPerSecond", 1_000.0) is .Some(value) { s.frames_per_second = .Some(value) }
+        // The server may stop reporting it, and the last rate must not stay on screen.
+        s.game_frames_per_second = metric(message, "gameFramesPerSecond", 1_000.0)
         if metric(message, "bitrateMbps", 10_000.0) is .Some(value) { s.bitrate_mbps = .Some(value) }
         if metric(message, "peakBitrateMbps", 10_000.0) is .Some(value) { s.peak_bitrate_mbps = .Some(value) }
     }

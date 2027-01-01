@@ -724,6 +724,7 @@ impl Telemetry {
             &mut self.previous_socket_bytes,
             &mut self.peak_bitrate_mbps,
         );
+        payload["gameFramesPerSecond"] = json!(self.transport.game_fps);
         payload["pingMs"] = json!(self.transport.ping_ms);
         payload["jitterMs"] = json!(self.transport.jitter_ms);
         payload["packetLossPercent"] = json!(self.transport.packet_loss_percent);

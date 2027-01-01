@@ -63,6 +63,13 @@ least and 1000 ms at most, the official GeForce NOW client's defaults. The RFC 4
 60 s) froze all input for seconds after a short dropout. This is OpenNOW's own and must be carried
 over to any newer str0m.
 
+### Data channel round trip
+
+`src/sctp/mod.rs` times a write until the peer has acknowledged it, and `Rtc::sctp_round_trip`
+returns the newest result. sctp-proto measures this too but only exposes the retransmission timeout
+(`Association::rtt`). Seats without ICE offer no other round trip on their media path. This is
+OpenNOW's own and must be carried over to any newer str0m.
+
 ## Verification
 
 - `late_packet_in_front_of_waiting_frame` fails on unpatched 0.23.0

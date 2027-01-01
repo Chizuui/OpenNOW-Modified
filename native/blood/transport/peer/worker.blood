@@ -196,7 +196,11 @@ priv fn TransportWorker.handle_event(mut w: TransportWorker, move event: webrtc.
             if state is .Disconnected { fail ended("ICE disconnected (direct UDP only; TURN relay gathering is unavailable)") }
         }
         .ChannelOpen { id, .. } => w.input_opened(w.input.channel_opened(w.channels, id))?
-        .ChannelData(data) => w.input_opened(w.input.channel_data(w.channels, data.id, data.data, std.perf.now_ns()))?
+        .ChannelData(data) => {
+            let now = std.perf.now_ns()
+            if data.id == w.channels.stats { w.stats.server_report(data.data, now) }
+            else { w.input_opened(w.input.channel_data(w.channels, data.id, data.data, now))? }
+        }
         .ChannelClose(id) => {
             if !w.input.channel_closed(w.channels, id) { return }
             set(w.input_ready, false)

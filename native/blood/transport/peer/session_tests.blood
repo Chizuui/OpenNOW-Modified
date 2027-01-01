@@ -31,7 +31,7 @@ test "local hevc main10 peer produces transport stats" {
         defer peer.release()
         let _ = peer.write(true, 90_123, [0, 0, 0, 1, 0x26, 0x01, 0xaf])?
         assert peer.frame()?.codec == "H265"
-        assert peer.until({ p => if p.stats is .Some(s) { s.ping_ms.is_some() && s.jitter_ms.is_some() && s.packet_loss_percent.is_some() && (s.socket_receive_bytes ?? 0) > 0 } else { false } })?
+        assert peer.until({ p => if p.stats is .Some(s) { s.ping_ms.is_some() && s.jitter_ms.is_some() && s.packet_loss_percent.is_some() && (s.socket_receive_bytes ?? 0) > 0 && s.game_fps == .Some(57.5) } else { false } })?
         let stats = peer.stats ?? TransportStats {}
         assert stats.packet_loss_percent == .Some(0.0)
         assert (stats.ping_ms ?? -1.0) >= 0.0 && (stats.jitter_ms ?? -1.0) >= 0.0

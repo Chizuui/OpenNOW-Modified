@@ -91,7 +91,7 @@ test "an accepted keyframe is acknowledged and restores the recovery budget" {
 
 test "telemetry gives each window its own rates and keeps unmeasured values null" {
     for ping in [Option<f64>.None, Option.Some(0.0), Option.Some(25.5)] {
-        let b = bench(0, Seen { ping_ms: ping })?
+        let b = bench(0, Seen { ping_ms: ping, game_fps: ping })?
         provide { Quiet, SessionLink.Fake(b.probe.share()) } {
             let st = feedback(true)
             st.window_started = ago(1000)
@@ -101,7 +101,7 @@ test "telemetry gives each window its own rates and keeps unmeasured values null
             assert number(first, "framesPerSecond") > 0.0
             assert number(first, "bitrateMbps") > 0.8 && number(first, "bitrateMbps") <= 1.0
             assert shown(first, "peakBitrateMbps") == shown(first, "bitrateMbps")
-            assert shown(first, "pingMs") == (match ping { .Some(n) => std.json.encode(std.json.Value.from_f64(n)), .None => "null" })
+            for key in ["pingMs", "gameFramesPerSecond"] { assert shown(first, key) == (match ping { .Some(n) => std.json.encode(std.json.Value.from_f64(n)), .None => "null" }) }
             for key in ["frameStageTimings", "decodeTimeMs", "decoderResidenceMs", "decodeTimings", "jitterMs", "packetLossPercent", "receiveBitrateMbps"] { assert shown(first, key) == "null" }
             st.window_started = ago(1000)
             st.receive(b.scope, .DecodeTimings(report(0, 2, 1, 0, engine.time.now())))

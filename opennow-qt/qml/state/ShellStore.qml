@@ -98,6 +98,17 @@ QtObject {
         const region = regions.find(item => item.url === selectedRegion || item.name === selectedRegion)
         return region ? String(region.name) : qsTr("Selected region")
     }
+    // Sessions name their server by host. The region list knows that host's name; without it the
+    // first label is the zone.
+    function sessionRegionName(session) {
+        const server = session ? [session.serverLocation, session.zone].find(
+            value => typeof value === "string" && value !== "") || "" : ""
+        const host = value => String(value).replace(/^\w+:\/\//, "").split(/[:/]/)[0].toLowerCase()
+        const region = regions.find(item => host(item.url) === host(server))
+        if (region)
+            return String(region.name)
+        return /^[\w-]+(\.[\w-]+)*\.[a-z]+$/i.test(server) ? server.split(".")[0].toUpperCase() : server
+    }
     property alias keyboardLayoutItems: settingsOwner.keyboardLayoutItems
     property var onboardingAwdlController: MacAwdl
     readonly property bool onboardingAwdlReady: true
@@ -3953,7 +3964,7 @@ QtObject {
         if (event.peakBitrateMbps !== undefined)
             fields.peakBitrateMbps = Number(event.peakBitrateMbps)
         // Keep missing measurements unavailable instead of converting null to 0.
-        for (const key of ["receiveBitrateMbps", "pingMs", "jitterMs", "packetLossPercent", "decodeTimeMs", "decoderResidenceMs", "latencyMs"]) {
+        for (const key of ["gameFramesPerSecond", "receiveBitrateMbps", "pingMs", "jitterMs", "packetLossPercent", "decodeTimeMs", "decoderResidenceMs", "latencyMs"]) {
             if (event[key] !== undefined)
                 fields[key] = event[key] === null || !Number.isFinite(Number(event[key]))
                     ? null : Number(event[key])

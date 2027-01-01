@@ -47,7 +47,7 @@ Item {
     readonly property real bitrateUsage: allocatedBitrateMbps > 0 && read("bitrateMbps") !== null
         ? Math.max(0, Math.min(1, read("bitrateMbps") / allocatedBitrateMbps)) : 0
     readonly property string toggleShortcut: String(ShellStore.settings.shortcutToggleStats ?? "Ctrl+N")
-    readonly property var heroCards: ["Fps", "Ping", "Latency"].map(key => cards.find(card => card.key === key)).filter(card => card !== undefined)
+    readonly property var heroCards: ["Fps", "GameFps", "Ping", "Latency"].map(key => cards.find(card => card.key === key)).filter(card => card !== undefined)
     readonly property var unmeasuredKeys: ["Decode", "Residence", "Latency", "Swap"]
     readonly property var ledgerCards: cards.filter(card => ["Receive", "Jitter", "Drops", "PacketLoss", "Decode", "Residence", "Swap", "LocalOutputFps", "Flight", "FlightDevice"].includes(card.key)
         && (card.key !== "Drops" || card.field === "videoDropCount" || card.value > 0))
@@ -134,10 +134,9 @@ Item {
         return Math.floor(total / 3600) + ":" + String(Math.floor(total / 60) % 60).padStart(2, "0") + ":" + String(total % 60).padStart(2, "0")
     }
     readonly property string region: String(session.regionName || session.region || session.serverRegionId
-        || (typeof session.serverLocation === "string" ? session.serverLocation : "")
-        || session.zone || qsTr("Region unavailable"))
+        || ShellStore.sessionRegionName(session) || qsTr("Region unavailable"))
     readonly property string rig: String(session.rigName || session.gpuName || session.gpuType || "")
-    readonly property string sessionDescription: [region, typeof session.serverLocation === "string" ? session.serverLocation : "", rig]
+    readonly property string sessionDescription: [region, ShellStore.sessionRegionName(session), rig]
         .filter((value, index, values) => value && values.indexOf(value) === index).join(" · ")
     readonly property string videoText: {
         const parts = []
@@ -161,6 +160,7 @@ Item {
         const cards = [
             {key:"Ping", label:qsTr("PING"), value:read("pingMs"), unit:"ms", field:"pingMs"},
             {key:"Fps", label:qsTr("STREAM FPS"), value:read("framesPerSecond"), unit:"fps", field:"framesPerSecond"},
+            {key:"GameFps", label:qsTr("GAME FPS"), value:read("gameFramesPerSecond"), unit:"fps", field:"gameFramesPerSecond"},
             {key:"Bitrate", label:qsTr("VIDEO BITRATE"), value:read("bitrateMbps"), unit:"Mbps", field:"bitrateMbps", decimals:1},
             {key:"Receive", label:qsTr("STREAM UDP RECEIVE"), value:read("receiveBitrateMbps"), unit:"Mbps", field:"receiveBitrateMbps", decimals:1},
             {key:"Jitter", label:qsTr("JITTER"), value:read("jitterMs"), unit:"ms", field:"jitterMs", decimals:1},
@@ -196,7 +196,7 @@ Item {
                         : device.status === "controller" ? "#F5A623" : "#A3FFFFFF"})
             }
         }
-        return cards.filter(item => shown(item.key === "Receive" ? "Bitrate" : item.key)
+        return cards.filter(item => shown(item.key === "Receive" ? "Bitrate" : item.key === "GameFps" ? "Fps" : item.key)
             && (!unmeasuredKeys.includes(item.key) || item.value !== null
                 || (item.key === "Swap" && swapGated)))
     }
@@ -317,7 +317,8 @@ Item {
                 id: compactRepeater
                 readonly property var metrics: {
                     const metrics = []
-                    if (root.shown("Fps")) metrics.push({value:root.format(root.read("framesPerSecond")), unit:"fps"})
+                    if (root.shown("Fps")) metrics.push({value:root.format(root.read("framesPerSecond")), unit:"fps"},
+                        {value:qsTr("GAME") + " " + root.format(root.read("gameFramesPerSecond")), unit:"fps", gameFps:true})
                     if (root.shown("Ping")) metrics.push({value:root.format(root.read("pingMs")), unit:"ms"})
                     if (root.shown("Bitrate")) metrics.push({value:qsTr("UDP RX") + " " + root.format(root.read("receiveBitrateMbps"), 1), unit:"Mbps", socketReceive:true})
                     if (root.shown("Region")) metrics.push({value:root.region, unit:"", region:true})
@@ -340,7 +341,8 @@ Item {
                         Image { visible: compactMetric.modelData.region === true; anchors.verticalCenter: parent.verticalCenter; width: 11; height: 11; sourceSize: Qt.size(22, 22); source: "qrc:/qt/qml/OpenNOW/res/icons/stats-globe.svg" }
                         Mono {
                             id: compactValue
-                            objectName: compactMetric.modelData.socketReceive === true ? "compactSocketReceive" : ""
+                            objectName: compactMetric.modelData.socketReceive === true ? "compactSocketReceive"
+                                : compactMetric.modelData.gameFps === true ? "compactGameFps" : ""
                             text: compactMetric.modelData.value
                             width: Math.min(implicitWidth, compactMetric.modelData.region ? 180 : 100)
                             font.pixelSize: compactMetric.modelData.region ? 10.5 : 12.5
@@ -439,8 +441,9 @@ Item {
                                 Mono { id: heroValue; text: root.format(hero.modelData.value); color: root.metricColor; font.pixelSize: 26 }
                                 Mono { anchors.baseline: heroValue.baseline; text: hero.modelData.unit; color: "#80FFFFFF"; font.pixelSize: 11; font.weight: Font.Medium }
                             }
-                            Mono { y: 43; text: hero.modelData.key === "Fps" ? qsTr("FPS") : hero.modelData.label; font.pixelSize: 10; font.letterSpacing: 0.95; color: "#80FFFFFF" }
-                            Sparkline { x: parent.width - width; y: 43; samples: root.history[hero.modelData.field] || [] }
+                            Mono { y: 43; width: parent.width - (graph.visible ? graph.width + 4 : 0); text: hero.modelData.label; font.pixelSize: 10; font.letterSpacing: 0.95; color: "#80FFFFFF" }
+                            // Four cards leave no room for a graph beside the label.
+                            Sparkline { id: graph; width: 30; visible: root.shown("Graphs") && root.heroCards.length < 4; x: parent.width - width; y: 43; samples: root.history[hero.modelData.field] || [] }
                         }
                     }
                 }

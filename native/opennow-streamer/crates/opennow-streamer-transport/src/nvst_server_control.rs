@@ -131,6 +131,7 @@ pub(crate) enum ServerControlMessage<'a> {
         stream_index: u32,
         mode: FramePacingFeedbackMode,
     },
+    ServerQos(&'a [u8]),
     Unhandled,
     Unknown(u16),
 }
@@ -190,6 +191,53 @@ pub(crate) struct ServerControlDiagnostics {
     pub(crate) last_unknown: Option<u16>,
     pub(crate) malformed: u64,
     pub(crate) invalid_stream: u64,
+    pub(crate) server_qos: u64,
+}
+
+/// A reading older than this is no longer the game's current rate.
+pub(crate) const GAME_FPS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A game frame rate as the server writes it, or `None` when it is not a believable one.
+pub(crate) fn read_game_fps(bytes: &[u8]) -> Option<f64> {
+    let fps = f64::from_le_bytes(bytes.get(..8)?.try_into().ok()?);
+    (0.0..=1_000.0).contains(&fps).then_some(fps)
+}
+
+/// Game FPS from a server QoS notification (`0x0101`) about the first video stream. Words: 1
+/// quality level, 2 round trip, 3 stream, 4 version, 5 to 7 quality levels. Version 1 adds the
+/// game FPS at 32, version 2 eight scores at 40, version 3 two more at 72.
+pub(crate) fn server_qos_game_fps(payload: &[u8]) -> Option<f64> {
+    let word = |offset: usize| {
+        let bytes = payload.get(offset..offset + 4)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    };
+    let length = match word(16)? {
+        0 => return None,
+        1 => 40,
+        2 => 72,
+        _ => 80,
+    };
+    if word(12)? != 0 || payload.len() < length {
+        return None;
+    }
+    read_game_fps(&payload[32..])
+}
+
+/// The first report of a session, whole, so that a log can confirm its layout.
+pub(crate) fn log_first_game_fps_report(source: &str, fps: Option<f64>, report: &[u8]) {
+    let hex = report
+        .iter()
+        .take(128)
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    opennow_streamer_protocol::log::log_async(
+        "INFO",
+        "game-fps",
+        &format!(
+            "first report source={source} fps={fps:?} bytes={} raw={hex}",
+            report.len()
+        ),
+    );
 }
 
 fn decode_control_message(
@@ -231,7 +279,8 @@ fn decode_control_message(
                 },
             }
         }
-        0x101..=0x103 | 0x106 | 0x10a..=0x111 | 0x113 | 0x206 | 0x325 | 0x408 => {
+        0x101 => ServerControlMessage::ServerQos(payload),
+        0x102 | 0x103 | 0x106 | 0x10a..=0x111 | 0x113 | 0x206 | 0x325 | 0x408 => {
             ServerControlMessage::Unhandled
         }
         _ => ServerControlMessage::Unknown(code),
@@ -239,7 +288,7 @@ fn decode_control_message(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -295,6 +344,43 @@ mod tests {
                 .iter()
                 .all(Result::is_ok)
         );
+    }
+
+    /// Every field holds a different number, so a wrong offset reads a wrong one.
+    pub(crate) fn server_qos_payload(version: u32, length: usize, game_fps: f64) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for word in [7_u32, 45_000, 23, 0, version, 91, 92, 93] {
+            payload.extend_from_slice(&word.to_le_bytes());
+        }
+        payload.extend_from_slice(&game_fps.to_le_bytes());
+        for score in 1..=10_u8 {
+            payload.extend_from_slice(&(f32::from(score) / 10.0).to_le_bytes());
+        }
+        payload.truncate(length);
+        payload
+    }
+
+    #[test]
+    fn server_qos_gives_the_game_rate_only_from_a_complete_report() {
+        for (version, length) in [(1, 40), (2, 72), (3, 80), (4, 80)] {
+            let payload = server_qos_payload(version, length, 57.5);
+            assert_eq!(payload.len(), length);
+            assert_eq!(server_qos_game_fps(&payload), Some(57.5), "{version}");
+            assert_eq!(server_qos_game_fps(&payload[..length - 1]), None);
+        }
+        for length in 0..40 {
+            assert_eq!(
+                server_qos_game_fps(&server_qos_payload(1, length, 60.0)),
+                None
+            );
+        }
+        assert_eq!(server_qos_game_fps(&server_qos_payload(0, 80, 60.0)), None);
+        let mut second_stream = server_qos_payload(3, 80, 60.0);
+        second_stream[12] = 1;
+        assert_eq!(server_qos_game_fps(&second_stream), None);
+        for fps in [f64::NAN, f64::INFINITY, -1.0, 1_000.5] {
+            assert_eq!(server_qos_game_fps(&server_qos_payload(3, 80, fps)), None);
+        }
     }
 
     fn command(code: u16, payload: &[u8]) -> Vec<u8> {

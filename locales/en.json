@@ -664,6 +664,7 @@
     "advancedAudioL4sAndFrameRateView": "Advanced · audio, L4S and frame-rate view",
     "videoFormatUnavailable": "Video format unavailable",
     "streamFpsLabel": "STREAM FPS",
+    "gameFpsLabel": "GAME FPS",
     "videoBitrateLabel": "VIDEO BITRATE",
     "streamUdpReceiveLabel": "STREAM UDP RECEIVE",
     "knownSessionPeerUdpDatagramBytes": "known session peer · UDP datagram bytes",

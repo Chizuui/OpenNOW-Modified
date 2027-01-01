@@ -51,6 +51,16 @@ QtObject {
         ShellStore.settings = Object.assign({}, settings, {providerRegions: {"other-provider": endpoint}})
         check(chrome.regionStatus() === "Automatic region", "another provider's selection must not leak")
 
+        const seat = {zone: "my-yes.partner.example.invalid", serverLocation: null}
+        ShellStore.regions = [{name: "MY YES", url: "https://my-yes.partner.example.invalid/"}]
+        check(ShellStore.sessionRegionName(seat) === "MY YES", "a session must use the name its host has in the region list")
+        ShellStore.regions = []
+        check(ShellStore.sessionRegionName(seat) === "MY-YES", "an unlisted host must be shortened to its zone")
+        for (const plain of ["EU-Southeast", "NP-DAL-04", "192.0.2.7"])
+            check(ShellStore.sessionRegionName({zone: plain}) === plain, "a readable zone must stay as it is")
+        check(ShellStore.sessionRegionName({zone: "EU-Southeast", serverLocation: "SOF"}) === "SOF", "the assigned location comes first")
+        check(ShellStore.sessionRegionName(null) === "", "no session has no region")
+
         ShellStore.settings = originalSettings
         ShellStore.regions = originalRegions
         ShellStore.regionPingResults = originalPings

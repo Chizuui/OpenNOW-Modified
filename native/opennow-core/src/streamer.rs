@@ -46,6 +46,7 @@ struct Snapshot {
     first_frame_latency_ms: Option<u64>,
     media_backend: Option<String>,
     frames_per_second: Option<f64>,
+    game_frames_per_second: Option<f64>,
     bitrate_mbps: Option<f64>,
     peak_bitrate_mbps: Option<f64>,
     backend_fallback_count: u64,
@@ -89,6 +90,7 @@ impl Default for Snapshot {
             first_frame_latency_ms: None,
             media_backend: None,
             frames_per_second: None,
+            game_frames_per_second: None,
             bitrate_mbps: None,
             peak_bitrate_mbps: None,
             backend_fallback_count: 0,
@@ -134,6 +136,7 @@ impl Snapshot {
             "firstFrameLatencyMs":self.first_frame_latency_ms,
             "mediaBackend":self.media_backend,
             "framesPerSecond":self.frames_per_second,
+            "gameFramesPerSecond":self.game_frames_per_second,
             "bitrateMbps":self.bitrate_mbps,
             "peakBitrateMbps":self.peak_bitrate_mbps,
             "backendFallbackCount":self.backend_fallback_count,
@@ -173,6 +176,7 @@ impl Snapshot {
             "firstFrameLatencyMs": self.first_frame_latency_ms,
             "mediaBackend": self.media_backend,
             "framesPerSecond": self.frames_per_second,
+            "gameFramesPerSecond": self.game_frames_per_second,
             "bitrateMbps": self.bitrate_mbps,
             "peakBitrateMbps": self.peak_bitrate_mbps,
             "backendFallbackCount": self.backend_fallback_count,
@@ -803,6 +807,7 @@ impl StreamerService {
             snapshot.first_frame_latency_ms = None;
             snapshot.media_backend = None;
             snapshot.frames_per_second = None;
+            snapshot.game_frames_per_second = None;
             snapshot.bitrate_mbps = None;
             snapshot.peak_bitrate_mbps = None;
             snapshot.backend_fallback_count = 0;
@@ -1886,6 +1891,8 @@ fn apply_child_telemetry(message: &Value, state: &Arc<Mutex<Snapshot>>) {
             if let Some(value) = metric("framesPerSecond", 1_000.0) {
                 snapshot.frames_per_second = Some(value);
             }
+            // The server may stop reporting it, and the last rate must not stay on screen.
+            snapshot.game_frames_per_second = metric("gameFramesPerSecond", 1_000.0);
             if let Some(value) = metric("bitrateMbps", 10_000.0) {
                 snapshot.bitrate_mbps = Some(value);
             }
@@ -4418,6 +4425,18 @@ mod tests {
         assert!(value.get("sessionId").is_none());
         assert!(value.get("executable").is_none());
         assert!(value.get("processId").is_none());
+
+        for (reported, expected) in [
+            (json!(57.5), json!(57.5)),
+            (Value::Null, Value::Null),
+            (json!(1_000.5), Value::Null),
+        ] {
+            let event = json!({"type":"telemetry","gameFramesPerSecond":reported});
+            apply_child_telemetry(&event, &state);
+            let snapshot = state.lock().expect("snapshot");
+            assert_eq!(snapshot.acceptance_value()["gameFramesPerSecond"], expected);
+            assert_eq!(snapshot.acceptance_value()["framesPerSecond"], 59.8);
+        }
     }
 
     #[test]

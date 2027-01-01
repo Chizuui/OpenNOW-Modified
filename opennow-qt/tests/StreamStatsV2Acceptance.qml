@@ -185,6 +185,17 @@ QtObject {
         check(stats.read("receiveBitrateMbps") === null && stats.report().includes("STREAM UDP RECEIVE: N/A Mbps"),
             "unavailable socket samples must not retain a previous rate")
         ShellStore.acceptNativeEvent({type:"telemetry", receiveBitrateMbps:82.1})
+        const compactGameFps = find(stats, "compactGameFps")
+        check(stats.cards.find(card => card.key === "Fps").value === 120
+            && stats.cards.find(card => card.key === "GameFps").value === null
+            && stats.report().includes("GAME FPS: N/A fps") && compactGameFps.text === qsTr("GAME") + " " + qsTr("N/A"),
+            "the stream rate never stands in for a game rate the server did not report")
+        ShellStore.acceptNativeEvent({type:"telemetry", gameFramesPerSecond:57.4})
+        check(stats.report().includes("GAME FPS: 57 fps") && compactGameFps.text === qsTr("GAME") + " 57"
+            && stats.heroCards[1].key === "GameFps" && stats.cards.find(card => card.key === "Fps").value === 120,
+            "the game rate sits beside the stream rate")
+        ShellStore.acceptNativeEvent({type:"telemetry", gameFramesPerSecond:null})
+        check(stats.read("gameFramesPerSecond") === null, "a game rate the server stopped reporting is cleared")
         check(stats.healthKnown && !stats.degraded, "zero packet loss is healthy")
         check(stats.videoText === "AV1 · 2560×1440 · 10-bit 4:2:0 · HDR", "real negotiated profile fields format correctly")
         check(stats.featureBadges.length === 1 && stats.featureBadges[0].text === "HDR", "only enabled features are advertised")
@@ -234,7 +245,7 @@ QtObject {
         for (let i = 0; i < 8; ++i) {
             ShellStore.acceptNativeEvent({type:"telemetry", jitterMs:stats.degraded ? 4.6 : 1.2,
                 pingMs:(stats.degraded ? 38 : 9) + i % 3,
-                framesPerSecond:(stats.degraded ? 112 : 120) - i % 2,
+                framesPerSecond:(stats.degraded ? 112 : 120) - i % 2, gameFramesPerSecond:(stats.degraded ? 74 : 91) - i % 4,
                 latencyMs:(stats.degraded ? 94 : 31) + i % 3})
             stats.sampleHistory()
         }

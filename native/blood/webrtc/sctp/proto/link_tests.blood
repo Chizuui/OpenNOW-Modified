@@ -161,6 +161,19 @@ test "packets that change places" {
     assert read_numbered(mut l, 2, 1000)? == .Some(1)
 }
 
+test "the round trip of a write is measured and follows a slower link" {
+    let l = connected_over(3, 30 * MS)?
+    for latency in [30 * MS, 60 * MS] {
+        l.latency = latency
+        write_numbered(mut l, 3, 0, 100)?
+        let sent = l.now
+        settle(mut l)
+        let .Some(newest) = l.sides[CLIENT].a.rto.newest else { assert false; return }
+        // The far side may hold one acknowledgement back for 200 ms.
+        assert newest.0 > sent && newest.1 >= 2 * latency && newest.1 <= 2 * latency + 200 * MS
+    }
+}
+
 test "messages in several fragments" {
     for unordered in [false, true] {
         let l = connected(3)?

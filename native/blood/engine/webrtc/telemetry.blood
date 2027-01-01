@@ -24,6 +24,7 @@ fn Telemetry.sample(mut t: Telemetry, now: std.time.Instant) -> Option<engine.js
     let elapsed = engine.time.since(t.window_started, now)
     if elapsed < engine.TELEMETRY_INTERVAL { return .None }
     let out = engine.media_telemetry(elapsed, t.frames, t.bytes, t.transport.socket_receive_bytes, mut t.previous_socket_bytes, mut t.peak_bitrate_mbps)
+    out.set("gameFramesPerSecond", engine.session.measured(t.transport.game_fps))
     out.set("pingMs", engine.session.measured(t.transport.ping_ms))
     out.set("jitterMs", engine.session.measured(t.transport.jitter_ms))
     out.set("packetLossPercent", engine.session.measured(t.transport.packet_loss_percent))

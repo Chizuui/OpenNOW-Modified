@@ -49,9 +49,12 @@ layer SessionLink.Live(live: LiveSession): SessionLink needs { protocol.log.LogS
     fn ping_ms() -> Option<f64> {
         let media = live.feedback.with({ mut f => f.ping_ms(std.perf.now_ns()) })
         if media.is_some() { return media }
-        if live.control_ping is .Some(ping) { ping.ping_ms(std.time.Instant { ns: std.perf.now_ns() }) } else { .None }
+        if live.control_ping is .Some(ping) && ping.ping_ms(std.time.Instant { ns: std.perf.now_ns() }) is .Some(ms) { return .Some(ms) }
+        // The control connection does not survive a change of network; the stream does.
+        live.feedback.with({ mut f => f.sctp_ping_ms(std.perf.now_ns()) })
     }
     fn network_metrics() -> Option<transport.NetworkMetrics> { live.feedback.with({ mut f => f.recent_network_metrics(std.perf.now_ns()) }) }
+    fn game_fps() -> Option<f64> { live.feedback.with({ mut f => f.game_fps(std.perf.now_ns()) }) }
     fn socket_receive_bytes() -> Option<u64> { .Some(live.feedback.with({ mut f => f.socket_receive_bytes() })) }
     fn frame_stage_timings() -> Option<transport.FrameStageTimings> {
         let timings = live.feedback.with({ mut f => f.frame_stage_timings() })

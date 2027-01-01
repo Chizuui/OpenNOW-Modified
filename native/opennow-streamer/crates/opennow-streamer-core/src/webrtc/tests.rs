@@ -28,6 +28,7 @@ fn accepted_frames_emit_webrtc_telemetry_with_optional_transport_stats() {
     assert_eq!(first["peakBitrateMbps"], 48.0);
     for key in [
         "receiveBitrateMbps",
+        "gameFramesPerSecond",
         "pingMs",
         "jitterMs",
         "packetLossPercent",
@@ -40,6 +41,7 @@ fn accepted_frames_emit_webrtc_telemetry_with_optional_transport_stats() {
         ping_ms: Some(12.0),
         jitter_ms: Some(2.5),
         packet_loss_percent: Some(0.5),
+        game_fps: Some(57.5),
     };
     telemetry.observe(&MediaFeedback::DecodeTimings(DecodeTimingsReport {
         epoch: 7,
@@ -73,6 +75,7 @@ fn accepted_frames_emit_webrtc_telemetry_with_optional_transport_stats() {
     assert_eq!(second["bitrateMbps"], 0.0);
     assert_eq!(second["peakBitrateMbps"], 48.0);
     assert_eq!(second["receiveBitrateMbps"], 8.0);
+    assert_eq!(second["gameFramesPerSecond"], 57.5);
     assert_eq!(second["pingMs"], 12.0);
     assert_eq!(second["jitterMs"], 2.5);
     assert_eq!(second["packetLossPercent"], 0.5);
@@ -88,6 +91,7 @@ fn accepted_frames_emit_webrtc_telemetry_with_optional_transport_stats() {
     let missing = receiver.try_recv().unwrap();
     for key in [
         "receiveBitrateMbps",
+        "gameFramesPerSecond",
         "pingMs",
         "jitterMs",
         "packetLossPercent",

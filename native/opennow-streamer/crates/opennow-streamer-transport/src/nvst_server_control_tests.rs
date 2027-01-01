@@ -1,4 +1,5 @@
 use super::*;
+use crate::nvst_server_control::tests::server_qos_payload;
 
 fn server_command(code: u16, payload: &[u8]) -> Vec<u8> {
     let mut bytes = code.to_le_bytes().to_vec();
@@ -148,4 +149,27 @@ fn unknown_and_malformed_server_commands_are_counted_not_terminal() {
         &events
     ));
     assert_eq!(diagnostics.unknown, u64::MAX);
+}
+
+#[test]
+fn server_qos_reports_publish_the_game_rate_until_it_is_stale() {
+    let feedback = NvstFeedbackState::default();
+    let mut diagnostics = ServerControlDiagnostics::default();
+    let (events, received) = mpsc::channel();
+    let now = Instant::now();
+    assert_eq!(feedback.game_fps(now), None);
+    let mut datagram = server_command(0x113, &[9; 6]);
+    datagram.extend(server_command(0x101, &server_qos_payload(3, 80, 47.25)));
+    datagram.extend(server_command(0x101, &server_qos_payload(3, 79, 12.0)));
+    assert!(!feedback.receive_server_control(&datagram, &mut diagnostics, &events));
+    assert_eq!(feedback.game_fps(Instant::now()), Some(47.25));
+    assert_eq!(feedback.game_fps(Instant::now() + GAME_FPS_TIMEOUT), None);
+    assert!(received.try_recv().is_err());
+    assert_eq!(
+        diagnostics,
+        ServerControlDiagnostics {
+            server_qos: 2,
+            ..ServerControlDiagnostics::default()
+        }
+    );
 }

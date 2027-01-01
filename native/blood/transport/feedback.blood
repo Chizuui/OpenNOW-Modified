@@ -142,6 +142,7 @@ pub struct NvstFeedbackState {
     report_expected: u32 = 0
     report_received: u32 = 0
     recent_network_metrics: RecentNetworkMetrics = RecentNetworkMetrics {}
+    game_fps: Option<GameFps> = .None
     bundle_receive_bytes: u64 = 0
     video_receive_bytes: u64 = 0
     dtls_ready: bool = false
@@ -149,6 +150,7 @@ pub struct NvstFeedbackState {
     ice_ping: Option<PingSample> = .None
     video_ping: Option<PingSample> = .None
     bundle_ping: Option<PingSample> = .None
+    sctp_ping: Option<PingSample> = .None
     /// Stays set through send attempts until a fresh keyframe is assembled.
     keyframe_needed: bool = false
     pub frame_invalidation: FrameInvalidationFeedback = FrameInvalidationFeedback {}
@@ -227,6 +229,19 @@ pub fn NvstFeedbackState.publish_ping(mut f: NvstFeedbackState, socket: StreamSo
     }
 }
 
+/// Keeps the lowest sample of a second: the server delays most acknowledgements a little.
+pub fn NvstFeedbackState.publish_sctp_ping(mut f: NvstFeedbackState, at: u64, elapsed: u64) {
+    if f.sctp_ping is .Some(kept) && elapsed > kept.elapsed && webrtc.since(at, kept.at) < webrtc.NS_PER_SEC { return }
+    f.sctp_ping = .Some(PingSample { at, elapsed })
+}
+
+/// The round trip on the control channels. Less exact than [[NvstFeedbackState.ping_ms]], but it lasts as
+/// long as the stream does.
+pub fn NvstFeedbackState.sctp_ping_ms(f: NvstFeedbackState, now: u64) -> Option<f64> {
+    let .Some(s) = f.sctp_ping else { return .None }
+    if webrtc.since(now, s.at) < STREAM_PING_TIMEOUT_NS { .Some(secs_f64(s.elapsed) * 1_000.0) } else { .None }
+}
+
 /// Round trip in nanoseconds: ICE first, then the video socket, then the bundle socket.
 pub fn NvstFeedbackState.ping(f: NvstFeedbackState, now: u64) -> Option<u64> {
     let samples = [f.ice_ping, f.video_ping, f.bundle_ping]
@@ -241,6 +256,9 @@ pub fn NvstFeedbackState.ping(f: NvstFeedbackState, now: u64) -> Option<u64> {
 pub fn NvstFeedbackState.ping_ms(f: NvstFeedbackState, now: u64) -> Option<f64> {
     if f.ping(now) is .Some(elapsed) { .Some(secs_f64(elapsed) * 1_000.0) } else { .None }
 }
+
+/// The game's own frame rate as the server last reported it, not the rate of received video.
+pub fn NvstFeedbackState.game_fps(f: NvstFeedbackState, now: u64) -> Option<f64> { current_game_fps(f.game_fps, now) }
 
 pub fn NvstFeedbackState.publish_stream_packet(mut f: NvstFeedbackState, ssrc: u32, highest_sequence: u32, rtp_timestamp: u32, now: u64, video: Option<VideoPacketArrival>) {
     f.video_ssrc = ssrc
@@ -635,7 +653,7 @@ pub fn SharedNvstFeedback.activate_presentation(s: SharedNvstFeedback, generatio
 }
 
 /// Takes in a message from the server's control channel. True when it ends the session.
-fn SharedNvstFeedback.receive_server_control(s: SharedNvstFeedback, bytes: [u8], mut diagnostics: ServerControlDiagnostics, events: std.sync.Sink<NvstReceiveEvent>) -> bool {
+fn SharedNvstFeedback.receive_server_control(s: SharedNvstFeedback, bytes: [u8], mut diagnostics: ServerControlDiagnostics, events: std.sync.Sink<NvstReceiveEvent>) -> bool needs { protocol.log.LogSink } {
     let messages = ServerControlMessages {}
     loop {
         let .Some(message) = messages.next(bytes) else { return false }
@@ -659,6 +677,11 @@ fn SharedNvstFeedback.receive_server_control(s: SharedNvstFeedback, bytes: [u8],
                 } else {
                     diagnostics.invalid_stream = diagnostics.invalid_stream.saturating_add(1)
                 }
+            }
+            .ServerQos { game_fps, start, length } => {
+                if diagnostics.server_qos == 0 { log_first_game_fps_report("server_qos", game_fps, bytes[start..start + length]) }
+                if game_fps is .Some(fps) { s.with({ mut f => f.game_fps = .Some(GameFps { at: std.perf.now_ns(), fps }) }) }
+                diagnostics.server_qos = diagnostics.server_qos.saturating_add(1)
             }
             .Unhandled => {}
             .Unknown { code } => {

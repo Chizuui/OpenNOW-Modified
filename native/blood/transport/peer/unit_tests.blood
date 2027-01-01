@@ -76,6 +76,35 @@ priv fn peer_stats(now: u64, round_trip: Option<u64>, responses: u64, loss: Opti
 
 priv fn near(value: Option<f64>, wanted: f64) -> bool { if value is .Some(v) { (v - wanted).abs() < 0.000001 } else { false } }
 
+/// Every field holds a different number, so a wrong offset reads a wrong one.
+fn stats_report(version: u8, game_fps: f64) -> Vec<u8> {
+    let out: Vec<u8> = [version]
+    for value in [75_000_000.0f64, 0.004, 21.0, game_fps] { out.push_u64_le(value.to_bits()) }
+    for score in 1..=10 { out.push_u32_le(score.to_f32().to_bits()) }
+    out.push(0)
+    out
+}
+
+priv fn reported_game_fps(bytes: [u8], age: u64) -> Option<f64> needs { protocol.log.LogSink } {
+    let stats = Stats.new(webrtc.media.Mid.from_str("video"), webrtc.media.Frequency.NINETY_KHZ)
+    stats.server_report(bytes, webrtc.NS_PER_SEC)
+    stats.peer(peer_stats((1 + age) * webrtc.NS_PER_SEC, .None, 0, .None)).game_fps
+}
+
+test "game fps comes only from a valid server report and expires" {
+    provide { std.sys.SystemStdio, protocol.log.LogSink } {
+        let bare = stats_report(4, 57.5)
+        let wrapped: Vec<u8> = [3]
+        wrapped.push_bytes(stats_report(5, 48.25))
+        assert reported_game_fps(bare, 4) == .Some(57.5) && reported_game_fps(wrapped, 4) == .Some(48.25)
+        assert reported_game_fps(bare, 5) == .None
+        let old: Vec<u8> = [3]
+        old.push_bytes(stats_report(3, 60.0))
+        let malformed: Vec<Vec<u8>> = [[], [3], bare[..32].to_vec(), wrapped[1..].to_vec(), old, stats_report(4, 0.0 / 0.0), stats_report(4, -1.0)]
+        for bytes in malformed { assert reported_game_fps(bytes, 0) == .None }
+    }
+}
+
 test "transport stats translate video jitter and ingress loss without inventing rtt" {
     let now: u64 = 1_000_000_000
     let ms = webrtc.NS_PER_MS

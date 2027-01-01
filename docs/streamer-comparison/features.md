@@ -259,6 +259,31 @@ boundary still need capture-backed verification.
 OpenNOW sends IDR `0x302` and reference-invalidation `0x301` with sender-authored frame ranges. Pending requests retry every 100 ms. RFI keeps its original bounded IDR-backstop deadline and stays available after a slow episode.
 Mjolnir video uses private NACK v2 and control IDR, not a second RTCP Receiver Report or PLI.
 
+### Inbound game frame rate
+
+The game's own frame rate is not the rate of received video, so the statistics show both. OpenNOW shows
+`N/A` when the server sends no usable report for 5 seconds. Both layouts come from static analysis of the
+official clients; no recorded session has confirmed them yet. Fields are little-endian.
+
+Control message `0x0101`, from `Bifrost2.dll` (`ServerControl`). Tests in `nvst_server_control.rs`.
+
+```
+u32 unread | u32 quality level | u32 round trip | u32 stream | u32 version | 3 x u32 quality level
+version 1 adds: f64 game FPS at 32
+version 2 adds: 8 x f32 scores at 40
+version 3 adds: 2 x f32 scores at 72
+```
+
+WebRTC `stats_channel`, from the official web client. A first byte of 3 is a marker before the body; with 4,
+the body starts there.
+
+```
+u8 version, 4 or later | f64 bandwidth | f64 jitter | f64 round trip | f64 game FPS | f32 scores
+```
+
+The `game-fps` log line holds the first report of a session in hex. The `nvst-control` line counts the
+reports as `serverQosReports` and gives the current `gameFps`.
+
 ## Inbound cursor examples
 
 Server `0x010f` system cursor. Tests in `extracts_system_cursor_notifications_from_server_control`.

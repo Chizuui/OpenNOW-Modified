@@ -13,6 +13,7 @@ struct Seen {
     closed: bool = false
     rumble: transport.PendingRumble = transport.PendingRumble {}
     ping_ms: Option<f64> = .None
+    game_fps: Option<f64> = .None
     socket_bytes: Option<u64> = .None
     stages: Option<transport.FrameStageTimings> = .None
     stage_reads: u64 = 0
@@ -58,6 +59,7 @@ layer SessionLink.Fake(move probe: Probe): SessionLink {
     fn take_rumble() -> transport.PendingRumble { probe.with({ mut seen => std.mem.replace(mut seen.rumble, transport.PendingRumble {}) }) }
     fn ping_ms() -> Option<f64> { probe.with({ mut seen => seen.ping_ms }) }
     fn network_metrics() -> Option<transport.NetworkMetrics> { .None }
+    fn game_fps() -> Option<f64> { probe.with({ mut seen => seen.game_fps }) }
     fn socket_receive_bytes() -> Option<u64> { probe.with({ mut seen => seen.socket_bytes }) }
     fn frame_stage_timings() -> Option<transport.FrameStageTimings> {
         probe.with({ mut seen =>

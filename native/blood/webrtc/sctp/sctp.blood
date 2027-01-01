@@ -208,6 +208,10 @@ pub fn RtcSctp.write(mut s: RtcSctp, id: u16, binary: bool, buf: [u8]) -> u64 fa
     s.assoc[0].write_stream(s.last_now, id, buf, ppi) catch { e => fail .Proto("$e") }
 }
 
+/// The newest measured round trip and when its acknowledgement arrived. It includes the time the peer
+/// held the acknowledgement back.
+pub fn RtcSctp.round_trip(s: RtcSctp) -> Option<(u64, u64)> { if s.assoc.is_empty() { .None } else { s.assoc[0].rto.newest } }
+
 /// Bytes of the stream that the peer has not acknowledged.
 pub fn RtcSctp.buffered_amount(s: RtcSctp, id: u16) -> u64 {
     if s.assoc.is_empty() { return 0 }

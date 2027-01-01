@@ -83,7 +83,14 @@ pub fn TimerTable.take_expired(mut t: TimerTable, timer: Timer, now: u64) -> boo
 }
 
 @derive(Copy)
-pub struct RtoManager { priv limits: RtoLimits, priv srtt: u64, priv rttvar: f64, priv rto: u64 }
+pub struct RtoManager {
+    priv limits: RtoLimits
+    priv srtt: u64
+    priv rttvar: f64
+    priv rto: u64
+    /// When the newest measured round trip ended, and how long it was.
+    pub newest: Option<(u64, u64)> = .None
+}
 
 pub fn RtoManager.new(limits: RtoLimits) -> RtoManager { RtoManager { limits, srtt: 0, rttvar: 0.0, rto: limits.initial } }
 
@@ -95,6 +102,7 @@ pub fn RtoManager.patience(m: RtoManager) -> u64 { m.srtt + std.num.max((4.0 * m
 
 /// Takes a round trip measured between two instants. Returns the smoothed value in milliseconds.
 pub fn RtoManager.measure(mut m: RtoManager, since: u64, now: u64) -> u64 {
+    m.newest = .Some((now, webrtc.since(now, since)))
     m.set_new_rtt(elapsed_ms(since, now))
 }
 

@@ -93,12 +93,15 @@ priv fn first_session_termination_reason(records: [u8]) -> Option<u16> {
 @derive(Copy, Eq, Show)
 pub enum FramePacingFeedbackMode { Never, Interval }
 
-/// A termination's `extra` is decoded in place, because the message cannot keep a borrow.
+/// A termination's `extra` and a QoS report's game FPS are decoded in place, because the message
+/// cannot keep a borrow.
 @derive(Copy, Eq, Show)
 pub enum ServerControlMessage {
     Timer { timer: NvstSessionTimer }
     Termination { termination: NvstServerTermination }
     FramePacingMode { stream_index: u32, mode: FramePacingFeedbackMode }
+    /// `start` is where the report is in the datagram.
+    ServerQos { game_fps: Option<f64>, start: u64, length: u64 }
     Unhandled
     Unknown { code: u16 }
     Malformed { error: ServerControlParseError }
@@ -129,7 +132,42 @@ pub fn ServerControlMessages.next(mut m: ServerControlMessages, bytes: [u8]) -> 
     let code = std.bytes.load_u16_le(bytes, m.at)
     m.at = end
     m.remaining -= 1
+    if code == 0x101 { return .Some(.ServerQos { game_fps: server_qos_game_fps(bytes[start..end]), start, length: end - start }) }
     .Some(decode_control_message(code, bytes[start..end]))
+}
+
+/// A reading older than this is no longer the game's current rate.
+const GAME_FPS_TIMEOUT_NS: u64 = 5 * webrtc.NS_PER_SEC
+
+/// The server's figure for the game's own frame rate, which is not the rate of received video.
+@derive(Copy)
+struct GameFps { at: u64, fps: f64 }
+
+fn current_game_fps(reading: Option<GameFps>, now: u64) -> Option<f64> {
+    if reading is .Some(r) && webrtc.since(now, r.at) < GAME_FPS_TIMEOUT_NS { .Some(r.fps) } else { .None }
+}
+
+/// A game frame rate as the server writes it, or `None` when it is not a believable one.
+fn read_game_fps(bytes: [u8], at: u64) -> Option<f64> {
+    if bytes.len() < at + 8 { return .None }
+    let fps = std.f64.from_bits(std.bytes.load_u64_le(bytes, at))
+    if fps >= 0.0 && fps <= 1_000.0 { .Some(fps) } else { .None }
+}
+
+/// Game FPS from a server QoS notification (`0x0101`) about the first video stream. Words: 1
+/// quality level, 2 round trip, 3 stream, 4 version, 5 to 7 quality levels. Version 1 adds the
+/// game FPS at 32, version 2 eight scores at 40, version 3 two more at 72.
+fn server_qos_game_fps(payload: [u8]) -> Option<f64> {
+    if payload.len() < 20 { return .None }
+    let length: u64 = match std.bytes.load_u32_le(payload, 16) { 0 => return .None, 1 => 40, 2 => 72, _ => 80 }
+    if std.bytes.load_u32_le(payload, 12) != 0 || payload.len() < length { return .None }
+    read_game_fps(payload, 32)
+}
+
+/// The first report of a session, whole, so that a log can confirm its layout.
+fn log_first_game_fps_report(source: str, game_fps: Option<f64>, report: [u8]) needs { protocol.log.LogSink } {
+    let fps = if game_fps is .Some(value) { "Some($value)" } else { "None" }
+    protocol.log.log_async("INFO", "game-fps", "first report source=$source fps=$fps bytes=${report.len()} raw=${diagnostic_hex(report, 128)}")
 }
 
 @derive(Copy, Eq)
@@ -138,6 +176,7 @@ pub struct ServerControlDiagnostics {
     pub last_unknown: Option<u16> = .None
     pub malformed: u64 = 0
     pub invalid_stream: u64 = 0
+    pub server_qos: u64 = 0
 }
 
 priv fn decode_control_message(code: u16, payload: [u8]) -> ServerControlMessage {
@@ -161,7 +200,7 @@ priv fn decode_control_message(code: u16, payload: [u8]) -> ServerControlMessage
                 mode: if std.bytes.load_u32_le(payload, 4) == 1 { .Interval } else { .Never }
             }
         }
-        0x101 | 0x102 | 0x103 | 0x106 | 0x113 | 0x206 | 0x325 | 0x408 => .Unhandled
+        0x102 | 0x103 | 0x106 | 0x113 | 0x206 | 0x325 | 0x408 => .Unhandled
         _ => if code >= 0x10a && code <= 0x111 { .Unhandled } else { .Unknown(code) }
     }
 }

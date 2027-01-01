@@ -31,13 +31,15 @@ pub(super) fn validate_packet(bytes: &[u8]) -> Result<u32, TransportError> {
 
 #[derive(Clone, Copy)]
 pub(super) struct InputChannels {
+    /// Server reports only; nothing is sent on it.
+    pub(super) stats: ChannelId,
     reliable: ChannelId,
     partial: ChannelId,
 }
 
 impl InputChannels {
     pub(super) fn create(rtc: &mut Rtc, lifetime: u16) -> Self {
-        rtc.direct_api().create_data_channel(ChannelConfig {
+        let stats = rtc.direct_api().create_data_channel(ChannelConfig {
             label: "stats_channel".to_owned(),
             ordered: false,
             reliability: Reliability::MaxRetransmits { retransmits: 0 },
@@ -53,7 +55,11 @@ impl InputChannels {
             reliability: Reliability::MaxPacketLifetime { lifetime },
             ..Default::default()
         });
-        Self { reliable, partial }
+        Self {
+            stats,
+            reliable,
+            partial,
+        }
     }
 
     pub(super) fn send(self, rtc: &mut Rtc, bytes: &[u8], partially_reliable: bool) -> bool {

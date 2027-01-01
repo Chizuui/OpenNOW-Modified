@@ -193,6 +193,7 @@ priv fn Peer.withholds(mut p: Peer, packet: [u8], to: std.sys.SocketAddr) -> boo
 priv fn Peer.handle(mut p: Peer, move event: webrtc.Event) fails { webrtc.RtcError } {
     match move event {
         .ChannelOpen { id, label } => {
+            if label == "stats_channel" { assert p.rtc.channel_write(id, true, stats_report(4, 57.5))? }
             if label != "input_channel_v1" { return }
             p.input_channel = .Some(id)
             assert p.rtc.channel_write(id, true, [0x0e, 0x02, 3, 0])?

@@ -84,8 +84,8 @@ test "accepted frames become telemetry, and the transport's numbers may be missi
     assert t.sample(std.time.Instant { ns: 10_999_000_000 }) is .None
     let first = (t.sample(second(11)) ?? engine.json.Object.new()).finish()
     assert number_of(first, "framesPerSecond") == .Some(60.0) && number_of(first, "bitrateMbps") == .Some(48.0) && number_of(first, "peakBitrateMbps") == .Some(48.0)
-    for key in ["receiveBitrateMbps", "pingMs", "jitterMs", "packetLossPercent", "decodeTimings", "decodeTimeMs", "decoderResidenceMs"] { assert is_null(first, key) }
-    t.transport = transport.peer.TransportStats { socket_receive_bytes: .Some(1_000_000), ping_ms: .Some(12.0), jitter_ms: .Some(2.5), packet_loss_percent: .Some(0.5) }
+    for key in ["receiveBitrateMbps", "gameFramesPerSecond", "pingMs", "jitterMs", "packetLossPercent", "decodeTimings", "decodeTimeMs", "decoderResidenceMs"] { assert is_null(first, key) }
+    t.transport = transport.peer.TransportStats { socket_receive_bytes: .Some(1_000_000), ping_ms: .Some(12.0), jitter_ms: .Some(2.5), packet_loss_percent: .Some(0.5), game_fps: .Some(57.5) }
     t.decode_timings = .Some(platform.DecodeTimingsReport {
         epoch: 7, outputs_total: 60, call: .Some(platform.DecodeStageTimings { p50_us: 1_500, p95_us: 1_500, max_us: 1_500 })
         residence: .Some(platform.DecodeStageTimings { p50_us: 2_000, p95_us: 2_000, max_us: 2_000 }), call_window_samples: 60, residence_window_samples: 60
@@ -94,7 +94,7 @@ test "accepted frames become telemetry, and the transport's numbers may be missi
     })
     let next = (t.sample(second(12)) ?? engine.json.Object.new()).finish()
     for (key, value) in [
-        ("framesPerSecond", 0.0f64), ("bitrateMbps", 0.0), ("peakBitrateMbps", 48.0), ("receiveBitrateMbps", 8.0), ("pingMs", 12.0), ("jitterMs", 2.5)
+        ("framesPerSecond", 0.0f64), ("bitrateMbps", 0.0), ("peakBitrateMbps", 48.0), ("receiveBitrateMbps", 8.0), ("gameFramesPerSecond", 57.5), ("pingMs", 12.0), ("jitterMs", 2.5)
         ("packetLossPercent", 0.5), ("decodeTimeMs", 1.5), ("decoderResidenceMs", 2.0)
     ] { assert number_of(next, key) == .Some(value) }
     let .Some(timings) = next.get_view("decodeTimings") else { fail NotFound {} }
@@ -103,7 +103,7 @@ test "accepted frames become telemetry, and the transport's numbers may be missi
     assert number_of((t.sample(second(13)) ?? engine.json.Object.new()).finish(), "receiveBitrateMbps") == .Some(4.0)
     t.transport = transport.peer.TransportStats {}
     let missing = (t.sample(second(14)) ?? engine.json.Object.new()).finish()
-    for key in ["receiveBitrateMbps", "pingMs", "jitterMs", "packetLossPercent"] { assert is_null(missing, key) }
+    for key in ["receiveBitrateMbps", "gameFramesPerSecond", "pingMs", "jitterMs", "packetLossPercent"] { assert is_null(missing, key) }
 }
 
 /// A session on a seat, with the test in place of the decoder.

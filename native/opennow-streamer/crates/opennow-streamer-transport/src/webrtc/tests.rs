@@ -30,6 +30,47 @@ fn peer_stats(now: Instant) -> PeerStats {
     }
 }
 
+/// Every field holds a different number, so a wrong offset reads a wrong one.
+fn stats_report(version: u8, game_fps: f64) -> Vec<u8> {
+    let mut body = vec![version];
+    for value in [75e6, 0.004, 21.0, game_fps] {
+        body.extend_from_slice(&value.to_le_bytes());
+    }
+    for score in 1..=10_u8 {
+        body.extend_from_slice(&f32::from(score).to_le_bytes());
+    }
+    body.push(0);
+    body
+}
+
+#[test]
+fn game_fps_comes_only_from_a_valid_server_report_and_expires() {
+    let now = Instant::now();
+    let game_fps = |bytes: &[u8], age: u64| {
+        let mut stats = Stats::new(Mid::from("video"), Frequency::NINETY_KHZ);
+        stats.server_report(bytes, now);
+        stats
+            .peer(peer_stats(now + Duration::from_secs(age)))
+            .game_fps
+    };
+    let bare = stats_report(4, 57.5);
+    let wrapped = [&[3], &stats_report(5, 48.25)[..]].concat();
+    assert_eq!(game_fps(&bare, 4), Some(57.5));
+    assert_eq!(game_fps(&wrapped, 4), Some(48.25));
+    assert_eq!(game_fps(&bare, 5), None);
+    for malformed in [
+        &[][..],
+        &[3],
+        &bare[..32],
+        &wrapped[1..],
+        &[&[3], &stats_report(3, 60.0)[..]].concat(),
+        &stats_report(4, f64::NAN),
+        &stats_report(4, -1.0),
+    ] {
+        assert_eq!(game_fps(malformed, 0), None, "{malformed:02x?}");
+    }
+}
+
 #[test]
 fn transport_stats_translate_video_jitter_and_ingress_loss_without_inventing_rtt() {
     let now = Instant::now();
@@ -394,6 +435,10 @@ impl Peer {
                             .unwrap()
                     );
                 }
+                Output::Event(Event::ChannelOpen(id, label)) if label == "stats_channel" => {
+                    let report = stats_report(4, 57.5);
+                    assert!(self.rtc.channel(id).unwrap().write(true, &report).unwrap());
+                }
                 Output::Event(Event::ChannelData(data)) => self.received.push(data.data),
                 Output::Event(Event::KeyframeRequest(_)) => self.keyframe_requests += 1,
                 _ => {}
@@ -576,6 +621,7 @@ fn local_hevc_main10_peer_produces_transport_stats() {
                 && stats.jitter_ms.is_some()
                 && stats.packet_loss_percent.is_some()
                 && stats.socket_receive_bytes.is_some_and(|bytes| bytes > 0)
+                && stats.game_fps == Some(57.5)
         })
     });
     let stats = peer.stats.unwrap();

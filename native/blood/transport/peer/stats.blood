@@ -9,6 +9,8 @@ pub struct TransportStats {
     pub jitter_ms: Option<f64> = .None
     pub packet_loss_percent: Option<f64> = .None
     pub socket_receive_bytes: Option<u64> = .None
+    /// The game's own frame rate as the server reports it, not the rate of received video.
+    pub game_fps: Option<f64> = .None
 }
 
 @derive(Copy)
@@ -19,12 +21,31 @@ struct Stats {
     video_clock_rate: webrtc.media.Frequency
     previous_responses: u64 = 0
     ice_ping: Option<IcePing> = .None
+    game_fps: Option<transport.GameFps> = .None
+    game_fps_logged: bool = false
     peer_loss: Option<f32> = .None
     video_loss: Option<f32> = .None
     latest: TransportStats = TransportStats {}
 }
 
 fn Stats.new(video_mid: webrtc.media.Mid, video_clock_rate: webrtc.media.Frequency) -> Stats { Stats { video_mid, video_clock_rate } }
+
+/// Game FPS from a server `stats_channel` report: `[3]` and a body, or a body alone. The body is a
+/// version byte, three `f64` network figures, then the game FPS.
+priv fn stats_channel_game_fps(bytes: [u8]) -> Option<f64> {
+    if bytes.is_empty() { return .None }
+    let body: u64 = match bytes[0] { 3 => 1, 4 => 0, _ => return .None }
+    if bytes.len() <= body || bytes[body] < 4 { return .None }
+    transport.read_game_fps(bytes, body + 25)
+}
+
+/// Kept for the next [[Stats.peer]]. An event for each report could fill the event queue.
+fn Stats.server_report(mut s: Stats, bytes: [u8], now: u64) needs { protocol.log.LogSink } {
+    let game_fps = stats_channel_game_fps(bytes)
+    if !s.game_fps_logged { transport.log_first_game_fps_report("stats_channel", game_fps, bytes) }
+    s.game_fps_logged = true
+    if game_fps is .Some(fps) { s.game_fps = .Some(transport.GameFps { at: now, fps }) }
+}
 
 /// The ping is the last ICE round trip, until it is five seconds old.
 fn Stats.peer(mut s: Stats, stats: webrtc.stats.PeerStats) -> TransportStats {
@@ -41,6 +62,7 @@ fn Stats.peer(mut s: Stats, stats: webrtc.stats.PeerStats) -> TransportStats {
     if s.ice_ping is .Some(ping) {
         if webrtc.since(stats.timestamp, ping.at) < PING_TIMEOUT_NS { s.latest.ping_ms = .Some(ping.round_trip.to_f64() / 1_000_000.0) }
     }
+    s.latest.game_fps = transport.current_game_fps(s.game_fps, stats.timestamp)
     s.latest.socket_receive_bytes = .Some(stats.peer_bytes_rx)
     s.peer_loss = stats.ingress_loss_fraction
     s.update_loss()

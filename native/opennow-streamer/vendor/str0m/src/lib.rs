@@ -2123,6 +2123,11 @@ impl Rtc {
         Some(Channel::new(sctp_stream_id, self))
     }
 
+    /// OpenNOW: the newest round trip measured on the data channels, and when it was measured.
+    pub fn sctp_round_trip(&self) -> Option<(Instant, std::time::Duration)> {
+        self.sctp.round_trip()
+    }
+
     /// Configure the Bandwidth Estimate (BWE) subsystem.
     ///
     /// Only relevant if BWE was enabled in the [`RtcConfig::enable_bwe()`]

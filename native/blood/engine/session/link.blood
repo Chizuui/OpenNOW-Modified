@@ -25,6 +25,7 @@ pub service SessionLink {
     fn take_rumble() -> transport.PendingRumble;
     fn ping_ms() -> Option<f64>;
     fn network_metrics() -> Option<transport.NetworkMetrics>;
+    fn game_fps() -> Option<f64>;
     fn socket_receive_bytes() -> Option<u64>;
     /// Sorts the last samples of every stage, so it is not for each turn of the loop.
     fn frame_stage_timings() -> Option<transport.FrameStageTimings>;

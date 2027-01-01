@@ -24,6 +24,7 @@ priv struct Snapshot {
     first_frame_latency_ms: Option<u64> = .None
     media_backend: Option<str> = .None
     frames_per_second: Option<f64> = .None
+    game_frames_per_second: Option<f64> = .None
     bitrate_mbps: Option<f64> = .None
     peak_bitrate_mbps: Option<f64> = .None
     backend_fallback_count: u64 = 0
@@ -70,6 +71,7 @@ priv fn shared_members(s: Snapshot) -> core_app.json.Object {
         .with("firstFrameLatencyMs", opt_u64(s.first_frame_latency_ms))
         .with("mediaBackend", core_app.json.opt_string(s.media_backend))
         .with("framesPerSecond", opt_f64(s.frames_per_second))
+        .with("gameFramesPerSecond", opt_f64(s.game_frames_per_second))
         .with("bitrateMbps", opt_f64(s.bitrate_mbps))
         .with("peakBitrateMbps", opt_f64(s.peak_bitrate_mbps))
         .with("backendFallbackCount", core_app.json.u64(s.backend_fallback_count))

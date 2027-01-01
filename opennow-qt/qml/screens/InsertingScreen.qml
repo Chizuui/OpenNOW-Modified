@@ -29,7 +29,7 @@ FocusScope {
         const rows = []
         const current = session || ({})
         if (current.gpuType) rows.push({label: qsTr("GPU"), value: String(current.gpuType)})
-        if (current.serverLocation || current.zone) rows.push({label: qsTr("Zone"), value: String(current.serverLocation || current.zone)})
+        if (current.serverLocation || current.zone) rows.push({label: qsTr("Zone"), value: ShellStore.sessionRegionName(current)})
         const settings = ShellStore.settings || ({})
         const requested = [settings.resolution ? String(settings.resolution) : "",
             settings.fps ? qsTr("%1 FPS").arg(settings.fps) : ""].filter(part => part !== "").join(" · ")

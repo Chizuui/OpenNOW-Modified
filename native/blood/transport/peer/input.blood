@@ -21,13 +21,14 @@ fn validate_packet(bytes: [u8]) -> u32 fails { TransportError } {
     kind
 }
 
+/// `stats` only brings server reports; nothing is sent on it.
 @derive(Copy)
-struct InputChannels { reliable: webrtc.channel.ChannelId, partial: webrtc.channel.ChannelId }
+struct InputChannels { stats: webrtc.channel.ChannelId, reliable: webrtc.channel.ChannelId, partial: webrtc.channel.ChannelId }
 
 /// `lifetime` is in milliseconds.
 fn InputChannels.create(mut rtc: webrtc.Rtc, lifetime: u16) -> InputChannels {
-    let _ = rtc.create_data_channel(webrtc.channel.ChannelConfig { label: "stats_channel", ordered: false, reliability: .MaxRetransmits { retransmits: 0 } })
     InputChannels {
+        stats: rtc.create_data_channel(webrtc.channel.ChannelConfig { label: "stats_channel", ordered: false, reliability: .MaxRetransmits { retransmits: 0 } })
         reliable: rtc.create_data_channel(webrtc.channel.ChannelConfig { label: "input_channel_v1" })
         partial: rtc.create_data_channel(webrtc.channel.ChannelConfig { label: "input_channel_partially_reliable", ordered: false, reliability: .MaxPacketLifetime { lifetime } })
     }

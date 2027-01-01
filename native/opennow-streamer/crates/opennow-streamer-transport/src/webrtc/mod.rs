@@ -978,6 +978,9 @@ impl TransportWorker {
                     self.emit(TransportEvent::InputReady(version))?;
                 }
             }
+            Event::ChannelData(data) if data.id == self.channels.stats => {
+                self.stats.server_report(&data.data, Instant::now());
+            }
             Event::ChannelData(data) => {
                 if let Some(version) = self.input.channel_data(self.channels, data.id, &data.data) {
                     self.input_ready.store(true, Ordering::Release);

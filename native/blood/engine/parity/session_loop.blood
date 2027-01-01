@@ -49,6 +49,7 @@ priv layer Recorder(move book: Notebook): engine.session.SessionLink {
     fn take_rumble() -> transport.PendingRumble { transport.PendingRumble {} }
     fn ping_ms() -> Option<f64> { .None }
     fn network_metrics() -> Option<transport.NetworkMetrics> { .None }
+    fn game_fps() -> Option<f64> { .None }
     fn socket_receive_bytes() -> Option<u64> { .None }
     fn frame_stage_timings() -> Option<transport.FrameStageTimings> { .None }
     fn last_assembled_at() -> Option<std.time.Instant> { .None }

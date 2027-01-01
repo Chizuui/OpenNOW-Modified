@@ -119,6 +119,7 @@ priv fn BundleLoop.step(mut b: BundleLoop, mut w: ReceiverWorker, send_keepalive
     if gate.allowed && gate.state.handshake_timed_out(b.input.started_at, now) { fail w.input_lost("input handshake timed out", .InputDeliveryFailed) }
     b.send_pings(w, now, send_keepalive)?
     if gate.allowed && gate.channels is .Some(channels) { b.reports.send_control_reports(w, channels, mut b.rtc, now) }
+    if b.rtc.sctp_round_trip() is .Some(newest) { w.feedback.with({ mut f => f.publish_sctp_ping(newest.0, newest.1) }) }
     if b.reports.stats_due(now) {
         b.reports.log_stats(w, b.receiver, b.input.delivery.snapshot(), "local_port=${b.local_port} peer_port=${b.peer.port()} inbound=${b.inbound} outbound=${b.outbound} pings=${b.keepalive.pings_sent} keepalive_deferred=${b.keepalive.deferred_total} ${b.readiness()}", now)
         b.reports.peak_buffered = 0

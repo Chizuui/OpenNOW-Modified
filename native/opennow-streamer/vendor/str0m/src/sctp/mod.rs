@@ -35,7 +35,17 @@ pub const LOCAL_MAX_MESSAGE_SIZE: u32 = 256 * 1024;
 /// Default max message size if remote doesn't advertise
 pub const DEFAULT_REMOTE_MAX_MESSAGE_SIZE: u32 = 64 * 1024;
 
+/// OpenNOW: times one write at a time, from its send until the peer has acknowledged it and
+/// everything before it.
+#[derive(Debug, Default)]
+struct RoundTrip {
+    written: u64,
+    pending: Option<(u64, Instant)>,
+    newest: Option<(Instant, Duration)>,
+}
+
 pub(crate) struct RtcSctp {
+    round_trip: RoundTrip,
     state: RtcSctpState,
     endpoint: Endpoint,
     fake_addr: SocketAddr,
@@ -298,6 +308,7 @@ impl RtcSctp {
         let fake_addr = "1.1.1.1:5000".parse().unwrap();
 
         RtcSctp {
+            round_trip: RoundTrip::default(),
             state: RtcSctpState::Uninited,
             endpoint,
             fake_addr,
@@ -593,13 +604,19 @@ impl RtcSctp {
 
     // TODO: fix sctp-proto so we don't need &mut here.
     pub fn available(&mut self) -> usize {
+        if self.assoc.is_none() {
+            return 0;
+        }
+
+        MAX_BUFFERED_ACROSS_STREAMS - self.buffered_total()
+    }
+
+    /// The amount currently buffered, including what was sent and not acknowledged yet.
+    fn buffered_total(&mut self) -> usize {
         let Some(assoc) = &mut self.assoc else {
             return 0;
         };
-
-        // The amount currently buffered.
-        let total: usize = self
-            .entries
+        self.entries
             .iter()
             .filter_map(|e| {
                 assoc
@@ -607,9 +624,13 @@ impl RtcSctp {
                     .ok()
                     .and_then(|s| s.buffered_amount().ok())
             })
-            .sum();
+            .sum()
+    }
 
-        MAX_BUFFERED_ACROSS_STREAMS - total
+    /// OpenNOW: the newest measured round trip and when its acknowledgement arrived. It includes
+    /// the time the peer held the acknowledgement back.
+    pub fn round_trip(&self) -> Option<(Instant, Duration)> {
+        self.round_trip.newest
     }
 
     pub fn write(&mut self, id: u16, binary: bool, buf: &[u8]) -> Result<usize, SctpError> {
@@ -646,7 +667,12 @@ impl RtcSctp {
             PayloadProtocolIdentifier::String
         };
 
-        Ok(stream.write_with_ppi(buf, ppi)?)
+        let written = stream.write_with_ppi(buf, ppi)?;
+        self.round_trip.written += written as u64;
+        self.round_trip
+            .pending
+            .get_or_insert((self.round_trip.written, self.last_now));
+        Ok(written)
     }
 
     pub fn buffered_amount(&mut self, id: u16) -> usize {
@@ -702,6 +728,13 @@ impl RtcSctp {
                     .as_mut()
                     .expect("association for event")
                     .handle_event(event);
+                if let Some((target, sent)) = self.round_trip.pending {
+                    let waiting = self.buffered_total() as u64;
+                    if self.round_trip.written.saturating_sub(waiting) >= target {
+                        self.round_trip.pending = None;
+                        self.round_trip.newest = Some((now, now.saturating_duration_since(sent)));
+                    }
+                }
             }
         }
     }

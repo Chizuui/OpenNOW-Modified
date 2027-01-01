@@ -377,3 +377,54 @@ fn a_lost_key_with_nothing_behind_it_is_resent_within_half_a_second() {
     let waited_ms = resent_at_ms.expect("the key must be resent") - LOST_AT_MS;
     assert!((300..=500).contains(&waited_ms), "waited {waited_ms} ms");
 }
+
+/// The player moves to a network with twice the delay halfway. Nothing tells the data channels.
+#[test]
+fn the_control_channels_measure_the_ping_across_a_change_of_network() {
+    let (mut client, mut server, channels, _) = connect_bundle_pair();
+    let start = Instant::now();
+    let (mut up, mut down) = (Pipe::default(), Pipe::default());
+    let feedback = NvstFeedbackState::default();
+    for ms in 0..6_000 {
+        let now = start + Duration::from_millis(ms);
+        let one_way_ms = if ms < 3_000 { 30 } else { 60 };
+        while let Some(packet) = up.pop(ms) {
+            receive(&mut server, true, now, &packet);
+        }
+        server.handle_input(Input::Timeout(now)).unwrap();
+        poll(
+            &mut server,
+            |packet| down.push(ms + one_way_ms, packet),
+            |_| {},
+        );
+        while let Some(packet) = down.pop(ms) {
+            receive(&mut client, false, now, &packet);
+        }
+        client.handle_input(Input::Timeout(now)).unwrap();
+        if ms % 17 == 0 {
+            channels.send_partial_control(&mut client, &[0; FRAME_ACK_BYTES]);
+        }
+        poll(
+            &mut client,
+            |packet| up.push(ms + one_way_ms, packet),
+            |_| {},
+        );
+        if let Some((at, elapsed)) = client.sctp_round_trip() {
+            feedback.publish_sctp_ping(at, elapsed);
+        }
+        let expected = match ms {
+            1_000..3_000 => 60.0..80.0,
+            4_500.. => 120.0..140.0,
+            _ => continue,
+        };
+        let ping = feedback.sctp_ping_ms(now).unwrap();
+        assert!(expected.contains(&ping), "{ping} ms after {ms} ms");
+    }
+    let silent = start + Duration::from_millis(6_000) + STREAM_PING_TIMEOUT;
+    assert_eq!(feedback.sctp_ping_ms(silent), None);
+    assert_eq!(
+        feedback.ping_ms(start),
+        None,
+        "the exact sources stay apart"
+    );
+}
